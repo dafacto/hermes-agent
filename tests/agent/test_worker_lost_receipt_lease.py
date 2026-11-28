@@ -16,10 +16,11 @@ import pytest
 from agent import runtime_session_store as store_module
 from agent.runtime_session_store import RuntimeSessionStore, WorkerPersistenceError, WorkerRPC
 from agent.turn_facade_lease import LEASE_TTL_SECONDS, DurableTurnLease
-from hermes_state import SessionDB
-from hermes_state_runtime import (
-    RuntimeStoreError, begin_runtime_epoch, mutate_worker_execution, register_worker_execution,
-)
+from persistence import PersistenceError
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_read import transcript_rows
+from tests.fixtures.storage_seed import seed_session
 
 HOLDER = 'pid=1:turn=t:platform=kanban'
 
@@ -34,11 +35,11 @@ def fast_receipts(monkeypatch):
 
 @pytest.fixture
 def owner_db(tmp_path):
-    db = SessionDB(tmp_path / 'state.db')
-    db.create_session('owned', 'cli', system_prompt='prefix')
-    epoch = begin_runtime_epoch(db, instance_id='fixture')
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, 'owned', 'cli')
+    epoch = db.runtime.begin_epoch(instance_id='fixture')
     scope = dict(epoch=epoch, execution_id='worker', session_id='owned', generation=0)
-    register_worker_execution(db, **scope, kind='compute', adoption_secret='secret')
+    db.worker_executions.register(**scope, kind='compute', adoption_secret='secret')
     try:
         yield db, scope
     finally:
@@ -46,9 +47,14 @@ def owner_db(tmp_path):
 
 
 def _receipts(db, execution_id='worker'):
-    rows = db._read_all('SELECT sequence FROM worker_receipts WHERE execution_id=? ORDER BY sequence',
-                        (execution_id,))
+    with raw_holder(db)._read_ctx() as conn:
+        rows = conn.execute('SELECT sequence FROM worker_receipts WHERE execution_id=? ORDER BY sequence',
+                            (execution_id,)).fetchall()
     return [row[0] for row in rows]
+
+
+def _contents(db, session_id='owned'):
+    return [row['content'] for row in transcript_rows(db, session_id)]
 
 
 def _lease(store, interrupts, *, expires_in):
@@ -84,8 +90,8 @@ def owner(monkeypatch, owner_db):
                 if stall == 'before_commit':
                     time.sleep(state.stall_s)  # health: allow HX013 -- the owner stall under test
             try:
-                reply = {'result': mutate_worker_execution(db, **params)}
-            except RuntimeStoreError as exc:
+                reply = {'result': db.worker_executions.persist_operation(**params)}
+            except PersistenceError as exc:
                 reply = {'error': {'code': -32000, 'message': str(exc)}}
             if delayed and stall == 'after_commit':
                 time.sleep(state.stall_s)  # health: allow HX013 -- the owner stall under test
@@ -129,13 +135,13 @@ def test_owner_stall_past_the_receipt_wait_keeps_the_lease_and_the_turn(
         renewals = [sent for sent in owner.sent if sent[1] == 'turn.renew']
         assert len(renewals) == 2 and renewals[0] == renewals[1] and renewals[0][0] == 2
         assert owner.connections == 2
-        assert owner.db.session_turn_lease_expires_at('owned', HOLDER) > time.time() + LEASE_TTL_SECONDS - 5
+        assert owner.db.coordination.turn_lease_expires_at(session_id='owned', holder=HOLDER) > time.time() + LEASE_TTL_SECONDS - 5
         # The worker carries on and finishes normally.
         assert store.append_messages_batch('owned', [{'role': 'assistant', 'content': 'done'}]) == 1
         store.release_session_turn_lease('owned', HOLDER)
         assert store.finish()['status'] == 'terminal'
         assert owner.stalled_done.wait(5)
-        assert [m['content'] for m in owner.db.get_messages('owned')] == ['done']
+        assert _contents(owner.db) == ['done']
         assert _receipts(owner.db) == [1, 2, 3, 4, 5]
     finally:
         store.close()
@@ -151,11 +157,11 @@ class _OwnerCalls:
         self.sent.append((params['sequence'], params['operation']))
         fault = self.faults.pop(0) if self.faults else None
         if fault == 'lost_reply':  # applied, but the answer never reached the worker
-            mutate_worker_execution(self.db, **params)
+            self.db.worker_executions.persist_operation(**params)
             raise TimeoutError('worker_receipt_timeout')
         if isinstance(fault, BaseException):
             raise fault
-        return mutate_worker_execution(self.db, **params)
+        return self.db.worker_executions.persist_operation(**params)
 
 
 def test_a_lost_append_receipt_is_resent_and_lands_once(owner_db, fast_receipts, tmp_path):
@@ -167,7 +173,7 @@ def test_a_lost_append_receipt_is_resent_and_lands_once(owner_db, fast_receipts,
         assert store.append_messages_batch('owned', rows) == 1
         assert '_row_id' in rows[0]
         assert owner.sent == [(1, 'transcript.append'), (1, 'transcript.append')]
-        assert [m['content'] for m in db.get_messages('owned')] == ['once']
+        assert _contents(db) == ['once']
         assert _receipts(db) == [1]
     finally:
         store.close()
@@ -273,7 +279,7 @@ def short_margin(monkeypatch):
 def _expiring_lease(store, owner_db_, interrupts, seconds):
     """A held lease whose committed row expires ``seconds`` from now, as the lease believes."""
     expiry = time.time() + seconds
-    owner_db_._write_sql('UPDATE session_turn_leases SET expires_at=?', (expiry,))
+    raw_holder(owner_db_)._write_sql('UPDATE session_turn_leases SET expires_at=?', (expiry,))
     agent = SimpleNamespace(session_id='owned',
                             interrupt=lambda message, **kwargs: interrupts.append((time.time(), message)))
     lease = DurableTurnLease(agent, store, 'owned', HOLDER, expires_at=expiry)
@@ -303,7 +309,7 @@ def test_less_time_left_than_one_receipt_wait_stops_the_turn_before_a_successor_
         assert result == [False]
         assert len(interrupts) == 1 and interrupts[0][0] < expiry
         time.sleep(max(0.0, expiry - time.time()) + 0.03)  # health: allow HX013 -- past the real row expiry
-        assert owner.db.try_acquire_session_turn_lease('owned', 'pid=2:turn=successor:platform=kanban')
+        assert owner.db.coordination.try_acquire_turn_lease(session_id='owned', holder='pid=2:turn=successor:platform=kanban')
         # The renewal is kept for recovery, exactly as sent, and nothing new was journaled after it.
         assert store.failure == 'worker_receipt_timeout'
         assert [entry['sequence'] for entry in store.journal['pending']] == [2]
@@ -314,7 +320,7 @@ def test_less_time_left_than_one_receipt_wait_stops_the_turn_before_a_successor_
         assert len(renewals) == 2 and renewals[0] == renewals[1] and renewals[0][0] == 2
         assert _receipts(owner.db) == [1, 2]
         assert store.journal['pending'] == [] and store.journal['next_sequence'] == 3
-        assert owner.db.session_turn_lease_expires_at('owned', HOLDER) is None
+        assert owner.db.coordination.turn_lease_expires_at(session_id='owned', holder=HOLDER) is None
     finally:
         store.failure = None
         store.journal['pending'] = []
@@ -350,7 +356,7 @@ def test_a_store_lock_held_past_the_window_stops_the_turn_before_expiry_and_jour
         assert [sent[1] for sent in owner.sent] == ['turn.acquire']
         assert store.failure is None and store.journal['pending'] == [] and store.journal['next_sequence'] == 2
         time.sleep(max(0.0, expiry - time.time()) + 0.03)  # health: allow HX013 -- past the real row expiry
-        assert owner.db.try_acquire_session_turn_lease('owned', 'pid=2:turn=successor:platform=kanban')
+        assert owner.db.coordination.try_acquire_turn_lease(session_id='owned', holder='pid=2:turn=successor:platform=kanban')
     finally:
         release.set()
         store.close()
