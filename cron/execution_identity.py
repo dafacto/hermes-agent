@@ -4,8 +4,9 @@ The scheduler binds it once it has won the execution's ``claimed`` → ``running
 restart-safe worker adopted it) and resets it when the fire ends. A fire's send that waits in the
 durable delivery queue is drained by the gateway inside that same identity, bound from the
 execution ledger row (``queued_delivery_identity``). Work started from a send that outlives it and
-serves other jobs' rows too (the gateway's shared ledger redelivery worker) starts in
-``outside_cron_execution()``, so no job's identity rides along. It is a ContextVar, so it follows
+serves other jobs' rows too (the gateway's ledger redelivery and adapter recovery) starts in
+``outside_cron_execution()``, and every ledger-row send runs inside ``without_cron_execution()``,
+so no job's identity rides along. It is a ContextVar, so it follows
 the agent onto the threads the scheduler already runs it on via ``contextvars.copy_context()`` and
 never leaks to another concurrently firing job or profile. Model output cannot reach it: tool
 subprocesses do not share the interpreter. Delegated children read ``None`` — they are not the
@@ -110,6 +111,19 @@ def outside_cron_execution() -> Context:
     context = copy_context()
     context.run(_CURRENT.set, None)
     return context
+
+
+@contextmanager
+def without_cron_execution() -> Iterator[None]:
+    """Run the block with no cron execution bound, whatever the caller bound; restored on exit.
+
+    The boundary for sends that belong to no fire: a gateway delivery-ledger row stores no job or
+    execution, so its send must never borrow the identity of whatever task happens to drain it."""
+    token = _CURRENT.set(None)
+    try:
+        yield
+    finally:
+        _CURRENT.reset(token)
 
 
 def _current_bound() -> Optional[_BoundCronExecution]:

@@ -18,7 +18,7 @@ from contextlib import nullcontext, suppress
 from contextvars import copy_context
 from pathlib import Path
 from agent.i18n import t
-from cron.execution_identity import outside_cron_execution
+from cron.execution_identity import outside_cron_execution, without_cron_execution
 from gateway.config import Platform
 from gateway.delivery import looks_like_telegram_private_chat_id, prime_revived_egress
 from gateway.platforms.base import BasePlatformAdapter
@@ -489,7 +489,15 @@ class GatewayStartupMixin:
     async def _redeliver_claimed_obligations(self, claimed: list) -> int:
         """Redeliver final responses for claimed rows (network half of the split): runs inside the
         bounded boot-send task, so a flood-limited send can be abandoned by the restore gate without
-        reopening the turn-replay window. Returns the redelivered count."""
+        reopening the turn-replay window. Returns the redelivered count.
+
+        Every ledger-row send goes through here. A row stores no cron job or execution, so it is sent
+        with none bound, whichever task drains it (flood worker, reconnect, boot): a cron identity in
+        the caller's context belongs to some other fire."""
+        with without_cron_execution():
+            return await self._send_claimed_obligations(claimed)
+
+    async def _send_claimed_obligations(self, claimed: list) -> int:
         # No early return on an empty claim: the boot sweep may have ADOPTED flood-refused rows that are
         # not due yet, and those still need their timer armed below.
         try:
