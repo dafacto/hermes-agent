@@ -19,6 +19,7 @@ from contextvars import copy_context
 from functools import partial
 from pathlib import Path
 from agent.i18n import t
+from cron.execution_identity import outside_cron_execution
 from gateway.config import Platform
 from gateway.delivery import looks_like_telegram_private_chat_id, prime_revived_egress
 from gateway.inbound_reply_context import record_replayed_cron, recording_cron_delivery
@@ -497,7 +498,10 @@ class GatewayStartupMixin:
                 pending.pop(key, None)
                 wakes.pop(key, None)
 
-        task = asyncio.create_task(_redeliver_after_wait(), name="flood-redelivery:{}:{}".format(*key))
+        # One worker drains every job's rows for this bot identity: it must not inherit the cron
+        # identity of whichever fire happened to arm it (cron/scheduler_delivery_standalone.py).
+        task = asyncio.create_task(_redeliver_after_wait(), name="flood-redelivery:{}:{}".format(*key),
+                                   context=outside_cron_execution())
         pending[key] = task
         # The gateway's ordinary shutdown drain must cancel sleeping timers too.
         background = getattr(self, "_background_tasks", None)
