@@ -3,7 +3,9 @@
 The scheduler binds it once it has won the execution's ``claimed`` → ``running`` transition (or a
 restart-safe worker adopted it) and resets it when the fire ends. A fire's send that waits in the
 durable delivery queue is drained by the gateway inside that same identity, bound from the
-execution ledger row (``queued_delivery_identity``). It is a ContextVar, so it follows
+execution ledger row (``queued_delivery_identity``). Work started from a send that outlives it and
+serves other jobs' rows too (the gateway's shared ledger redelivery worker) starts in
+``outside_cron_execution()``, so no job's identity rides along. It is a ContextVar, so it follows
 the agent onto the threads the scheduler already runs it on via ``contextvars.copy_context()`` and
 never leaks to another concurrently firing job or profile. Model output cannot reach it: tool
 subprocesses do not share the interpreter. Delegated children read ``None`` — they are not the
@@ -12,7 +14,7 @@ scheduled occurrence.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from contextvars import ContextVar, Token
+from contextvars import Context, ContextVar, Token, copy_context
 from dataclasses import dataclass
 import logging
 import sqlite3
@@ -96,6 +98,18 @@ def queued_delivery_identity(queued_job: Mapping[str, Any]) -> Iterator[None]:
         yield
     finally:
         exit_cron_execution(token)
+
+
+def outside_cron_execution() -> Context:
+    """A copy of the current context with no cron execution bound, for a task that outlives this
+    send and drains other jobs' rows (``create_task(..., context=outside_cron_execution())``).
+
+    asyncio copies the caller's context into every callback and task, so a shared worker armed from
+    inside a fire would otherwise send every later row as that fire. Everything else the caller bound
+    (profile scope, home override) carries over."""
+    context = copy_context()
+    context.run(_CURRENT.set, None)
+    return context
 
 
 def _current_bound() -> Optional[_BoundCronExecution]:
