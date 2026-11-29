@@ -18,6 +18,9 @@ import pytest
 
 from agent.runtime_session_store import WorkerRPC
 
+# The ticket test patches the POSIX control-socket connector; Windows dials a named pipe instead.
+pytestmark = pytest.mark.platforms("posix")
+
 # Well under the 5 s the ticket used to wait regardless of the caller, with room for a busy runner.
 _SLACK_S = 2.0
 
