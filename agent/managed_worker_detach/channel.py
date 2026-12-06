@@ -259,14 +259,24 @@ class DetachableChannel(WorkerChannel):
                 seen = self.attachments
         return True
 
-    def await_reattach(self, seen):
+    def await_reattach(self, seen, *, deadline=None):
         """A store call failed: True once a new owner attached after attachment ``seen``. The owner's
         loss must show within ``OWNER_LOSS_SETTLE_SECONDS`` or the failure is the call's own."""
         with self.lock:
+            settle_wait = OWNER_LOSS_SETTLE_SECONDS
+            if deadline is not None:
+                settle_wait = min(settle_wait, deadline - time.monotonic())
+                if settle_wait <= 0:
+                    return False
             if not self.changed.wait_for(lambda: self.orphaned or self.attachments > seen,
-                                         timeout=OWNER_LOSS_SETTLE_SECONDS):
+                                         timeout=settle_wait):
                 return False
-            return self.changed.wait_for(lambda: self.attachments > seen, timeout=ADOPT_GRACE_SECONDS)
+            adopt_wait = ADOPT_GRACE_SECONDS
+            if deadline is not None:
+                adopt_wait = min(adopt_wait, deadline - time.monotonic())
+                if adopt_wait <= 0:
+                    return self.attachments > seen
+            return self.changed.wait_for(lambda: self.attachments > seen, timeout=adopt_wait)
 
 
 class DetachedRPC:
@@ -292,9 +302,19 @@ class DetachedRPC:
     def __getattr__(self, name):
         return getattr(self.rpc, name)
 
+    def _await_reattach(self, seen, deadline):
+        if deadline is None:
+            return self.channel.await_reattach(seen)
+        return self.channel.await_reattach(seen, deadline=deadline)
+
     def __call__(self, method, **params):
+        return self.call_by(None, method, **params)
+
+    def call_by(self, deadline, method, /, **params):
         recovered_stale_epoch = False
         while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError('worker_call_deadline')
             with self.channel.lock:
                 seen = self.channel.attachments
                 epoch = self.channel.epoch
@@ -302,20 +322,28 @@ class DetachedRPC:
                 reattached_at = self.channel.reattached_at if method == 'worker.persist' else None
             if method == 'worker.persist':
                 if orphaned:
-                    if not self.channel.await_reattach(seen):
+                    if not self._await_reattach(seen, deadline):
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise TimeoutError('worker_call_deadline')
                         raise WorkerPersistenceError('owner_unavailable')
                     continue
                 if epoch is not None:
                     params = {**params, 'epoch': epoch}
             try:
                 if method == 'worker.persist':
-                    return self.rpc(method, _attachment=seen, **params)
-                return self.rpc(method, **params)
+                    if deadline is None:
+                        return self.rpc(method, _attachment=seen, **params)
+                    return self.rpc.call_by(deadline, method, _attachment=seen, **params)
+                if deadline is None:
+                    return self.rpc(method, **params)
+                return self.rpc.call_by(deadline, method, **params)
             except WorkerOwnerChanged:
                 # No frame was sent; take the new coherent epoch/attachment snapshot.
                 continue
             except Exception as exc:  # health: allow BLE001 -- re-raised unless the owner provably restarted
                 if method not in _RETRY_METHODS:
+                    raise
+                if deadline is not None and time.monotonic() >= deadline:
                     raise
                 if isinstance(exc, WorkerPersistenceError) and str(exc) in {
                     'stale_epoch', 'stale_generation', 'permission_denied',
@@ -326,7 +354,7 @@ class DetachedRPC:
                     # so a stale_epoch refusal had no effect; only a verified newer-epoch handoff
                     # permits one retry of the exact same pending worker.persist entry.
                     if (str(exc) != 'stale_epoch' or recovered_stale_epoch
-                            or not self.channel.await_reattach(seen)):
+                            or not self._await_reattach(seen, deadline)):
                         raise
                     with self.channel.lock:
                         if self.channel.epoch is None or self.channel.epoch <= params['epoch']:
@@ -335,14 +363,17 @@ class DetachedRPC:
                     continue
                 if isinstance(exc, (WorkerOwnerStarting, WorkerOwnerUnreachable)) and reattached_at is not None:
                     startup_deadline = reattached_at + REATTACH_SERVE_SECONDS
-                    if time.monotonic() + 1 < startup_deadline:
-                        time.sleep(1)
+                    if deadline is not None:
+                        startup_deadline = min(startup_deadline, deadline)
+                    left = startup_deadline - time.monotonic()
+                    if left > 0:
+                        time.sleep(min(1.0, left))
                         if time.monotonic() < startup_deadline:
                             continue
                 # Outside the pre-send startup case, a previous attachment is not
                 # evidence this attempt reached a different owner. Retry only after
                 # a new attachment relative to this attempt's snapshot.
-                if not self.channel.await_reattach(seen):
+                if not self._await_reattach(seen, deadline):
                     raise
 
 
