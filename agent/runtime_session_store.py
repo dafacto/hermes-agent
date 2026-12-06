@@ -42,12 +42,12 @@ def _acquire_by(lock, deadline):
 
 def _wait_until(deadline, limit):
     """How long the next step may wait: ``limit``, cut to what is left before ``deadline``.
-    Raises ``TimeoutError('worker_call_deadline')`` once nothing is left (nothing was sent)."""
+    Raises ``WorkerCallDeadline('worker_call_deadline')`` once nothing is left (nothing was sent)."""
     if deadline is None:
         return limit
     left = deadline - time.monotonic()
     if left <= 0:
-        raise TimeoutError('worker_call_deadline')
+        raise WorkerCallDeadline('worker_call_deadline')
     return min(limit, left)
 
 
@@ -110,6 +110,14 @@ class WorkerReceiptTimeout(TimeoutError):
 
     Typically the owner's event loop stalled (memory pressure). Journal entries are idempotent per
     (execution, sequence, digest), so ``RuntimeSessionStore`` resends the same entry on a new connection.
+    """
+
+
+class WorkerCallDeadline(TimeoutError):
+    """The caller's deadline expired before any request frame was sent to the owner.
+
+    Nothing reached the owner and the journal entry is still next in order, so a later write
+    may replay the retained entry first (exact-retry) instead of staying poisoned.
     """
 
 
@@ -176,21 +184,22 @@ class _OwnerLink:
 
     def send(self, request_id, message, deadline=None):
         """Send one request; with ``deadline`` (monotonic) the send ends by then. If the deadline
-        is already spent before sending, raises ``TimeoutError('worker_call_deadline')`` without
-        touching the socket. A send still blocked at the deadline (the owner not reading) is cut
-        with the connection, never left running: ``WorkerReceiptTimeout('worker_receipt_timeout')``,
-        since part of the frame may have gone and only the journal's exact retry may resend it."""
+        is already spent before sending, raises ``WorkerCallDeadline('worker_call_deadline')``
+        without touching the socket. A send still blocked at the deadline (the owner not reading)
+        is cut with the connection, never left running:
+        ``WorkerReceiptTimeout('worker_receipt_timeout')``, since part of the frame may have gone
+        and only the journal's exact retry may resend it."""
         if deadline is None:
             self.awaiting = request_id
             self.ws.send(message)
             return
         if time.monotonic() >= deadline:
-            raise TimeoutError('worker_call_deadline')
+            raise WorkerCallDeadline('worker_call_deadline')
         with self.guard:
             if self.cut:
                 raise WorkerReceiptTimeout('worker_receipt_timeout')
             if time.monotonic() >= deadline:
-                raise TimeoutError('worker_call_deadline')
+                raise WorkerCallDeadline('worker_call_deadline')
             self.awaiting = request_id
             self.send_by = deadline
             if self.watch is None:
@@ -283,7 +292,7 @@ class WorkerRPC:
             except (GatewayClientError, OSError) as exc:
                 # Cut off by this call's deadline (not the owner's 5 s): nothing was sent.
                 if time.monotonic() >= deadline:
-                    raise TimeoutError('worker_call_deadline') from exc
+                    raise WorkerCallDeadline('worker_call_deadline') from exc
                 raise
         url, protocols = gateway_ws_target(endpoint, ticket)
         # The owner is loopback, like connect_gateway's peer: an inherited HTTPS_PROXY must not carry it.
@@ -325,10 +334,10 @@ class WorkerRPC:
             raise WorkerRPCRefused('synchronous_rpc_on_event_loop')
         from websockets.exceptions import ConnectionClosed
         if not _acquire_by(self.lock, deadline):
-            raise TimeoutError('worker_call_deadline')
+            raise WorkerCallDeadline('worker_call_deadline')
         try:
             if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError('worker_call_deadline')
+                raise WorkerCallDeadline('worker_call_deadline')
             self.request_id += 1
             request_id = self.request_id
             message = json.dumps({'jsonrpc': '2.0', 'id': request_id, 'method': method, 'params': params})
@@ -489,7 +498,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
     def _record_failure(self, exc):
         """Remember why writes stopped and whether a later call may re-probe (exc or its message)."""
         self.failure = str(exc)
-        self._failure_retryable = isinstance(exc, WorkerRPCRefused)
+        self._failure_retryable = isinstance(exc, (WorkerRPCRefused, WorkerCallDeadline))
 
     def _raise_if_failed(self, *, deadline=None):
         """Stop every later write on a failure, except one the store can re-derive (see class doc).
@@ -579,17 +588,18 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         error raised by the redial itself, and any other error are final.
         """
         call_by = getattr(self.rpc, 'call_by', None) if deadline is not None else None
-        started, slowest = time.monotonic(), None  # slowest: the longest attempt the owner left unanswered
+        started, slowest, lost_exc = time.monotonic(), None, None
         while True:
             attempt = time.monotonic()
             try:
                 if call_by is not None:
                     return call_by(deadline, 'worker.persist', **self.scope, **entry)
                 if deadline is not None and attempt >= deadline:
-                    raise TimeoutError('worker_call_deadline')
+                    raise WorkerCallDeadline('worker_call_deadline')
                 return self.rpc('worker.persist', **self.scope, **entry)
             except Exception as exc:  # health: allow BLE001 -- re-raised unless it is the owner's silence
                 if self._receipt_lost(exc):
+                    lost_exc = exc
                     slowest = max(slowest or 0.0, time.monotonic() - attempt)
                 elif slowest is None or not self._owner_unreachable(exc):
                     raise
@@ -602,6 +612,10 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                     remaining = (RECEIPT_RECOVERY_S - (now - started)) if deadline is None else (deadline - now)
                     fits = remaining >= slowest if deadline is None else True
                 if remaining <= 0 or not fits:
+                    # An earlier attempt already went on the wire (unknown outcome): do not let a
+                    # later redial's pre-send deadline downgrade it into a retryable failure.
+                    if lost_exc is not None and isinstance(exc, WorkerCallDeadline):
+                        raise lost_exc from exc
                     raise
                 logger.warning('worker.persist seq %s: %s; resending on a new connection (%.0fs left)',
                                entry['sequence'], exc, remaining)
