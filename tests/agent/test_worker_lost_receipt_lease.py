@@ -440,6 +440,29 @@ def test_a_call_past_its_deadline_never_dials_or_sends(owner, tmp_path):
         rpc.close()
 
 
+def test_an_expired_call_never_sends_on_a_warm_connection(owner, tmp_path):
+    """Codex MED: with a warm cached link and a free lock, an already-expired deadline must not
+    arm or write a frame to the owner (neither through call_by nor through _OwnerLink.send)."""
+    rpc = WorkerRPC(tmp_path)
+    try:
+        assert rpc('worker.persist', **owner.scope, sequence=1,
+                   operation='turn.acquire', payload={'holder': HOLDER, 'ttl_seconds': 300.0})['value'] is True
+        assert rpc.link is not None and rpc.link.reader.is_alive()
+        assert len(owner.sent) == 1
+        with pytest.raises(TimeoutError, match='worker_call_deadline'):
+            rpc.call_by(time.monotonic() - 1.0, 'worker.persist', **owner.scope, sequence=2,
+                        operation='turn.renew', payload={'holder': HOLDER, 'ttl_seconds': 300.0})
+        assert len(owner.sent) == 1
+        with pytest.raises(TimeoutError, match='worker_call_deadline'):
+            rpc.link.send(99, json.dumps({'jsonrpc': '2.0', 'id': 99, 'method': 'worker.persist',
+                                          'params': {**owner.scope, 'sequence': 2, 'operation': 'turn.renew',
+                                                     'payload': {'holder': HOLDER, 'ttl_seconds': 300.0}}}),
+                          time.monotonic() - 1.0)
+        assert len(owner.sent) == 1
+    finally:
+        rpc.close()
+
+
 class _BlockedStore:
     """A store whose renewal ignores its patience and blocks until released, then answers ``True``."""
     turn_lease_refresh_patience_cap_s = float('inf')
