@@ -23,7 +23,7 @@ import time
 
 from agent.managed_worker import WorkerChannel, encode_frame, read_frame
 from agent.runtime_session_store import (
-    WorkerOwnerChanged, WorkerOwnerStarting, WorkerOwnerUnreachable, WorkerPersistenceError,
+    WorkerCallDeadline, WorkerOwnerChanged, WorkerOwnerStarting, WorkerOwnerUnreachable, WorkerPersistenceError,
 )
 
 # How long an orphaned worker waits for a new owner before it ends itself and its group, as an
@@ -314,7 +314,7 @@ class DetachedRPC:
         recovered_stale_epoch = False
         while True:
             if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError('worker_call_deadline')
+                raise WorkerCallDeadline('worker_call_deadline')
             with self.channel.lock:
                 seen = self.channel.attachments
                 epoch = self.channel.epoch
@@ -324,7 +324,7 @@ class DetachedRPC:
                 if orphaned:
                     if not self._await_reattach(seen, deadline):
                         if deadline is not None and time.monotonic() >= deadline:
-                            raise TimeoutError('worker_call_deadline')
+                            raise WorkerCallDeadline('worker_call_deadline')
                         raise WorkerPersistenceError('owner_unavailable')
                     continue
                 if epoch is not None:
