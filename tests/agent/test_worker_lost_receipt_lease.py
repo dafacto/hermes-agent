@@ -24,6 +24,7 @@ from websockets.frames import Close
 from agent import runtime_session_store as store_module
 from agent.runtime_session_store import (
     RuntimeSessionStore,
+    WorkerCallDeadline,
     WorkerPersistenceError,
     WorkerRPC,
     WorkerRPCRefused,
@@ -427,6 +428,58 @@ def test_the_calls_own_lock_held_past_the_window_sends_nothing_and_keeps_the_ent
         store.journal['pending'] = []
         store.close()
         rpc.close()
+
+
+def test_pre_send_deadline_contention_allows_later_release_in_order(owner, short_margin, tmp_path):
+    """LOW-1: a definite pre-send deadline miss (rpc.lock held past the renewal window) must not
+    poison later writes like release_session_turn_lease; the retained entry replays in order via
+    exact-retry, then the release lands cleanly with no duplicate commit."""
+    rpc = WorkerRPC(tmp_path)
+    store = RuntimeSessionStore(rpc, owner.scope, tmp_path / 'outbox')
+    interrupts = []
+    try:
+        assert store.try_acquire_session_turn_lease('owned', HOLDER) is True
+        lease, expiry = _expiring_lease(store, owner.db, interrupts, 1.0)
+        with rpc.lock:
+            assert lease.refresh_tick() is False
+            assert time.time() < expiry
+        assert store.failure == 'worker_call_deadline'
+        assert store._failure_retryable is True
+        assert [sent[1] for sent in owner.sent] == ['turn.acquire']
+        # Turn unwind releases the lease without manual retry_pending(): seq 2 replays, then seq 3 lands.
+        store.release_session_turn_lease('owned', HOLDER)
+        assert store.failure is None and store.journal['pending'] == []
+        assert [(s[0], s[1]) for s in owner.sent] == [(1, 'turn.acquire'), (2, 'turn.renew'), (3, 'turn.cleanup')]
+        assert _receipts(owner.db) == [1, 2, 3]
+        assert owner.db.coordination.turn_lease_expires_at(session_id='owned', holder=HOLDER) is None
+    finally:
+        store.failure = None
+        store._failure_retryable = False
+        store.journal['pending'] = []
+        store.close()
+        rpc.close()
+
+
+def test_unknown_outcome_followed_by_redial_deadline_stays_sticky(owner_db, tmp_path):
+    """If attempt 0 was sent and lost its receipt (outcome unknown), a later resend hitting the
+    call deadline must keep the failure sticky instead of marking it retryable."""
+    db, scope = owner_db
+    owner_calls = _OwnerCalls(
+        db, ['lost_reply', WorkerCallDeadline('worker_call_deadline')], delay_s=0.05,
+    )
+    store = RuntimeSessionStore(owner_calls, scope, tmp_path / 'outbox')
+    try:
+        with pytest.raises(WorkerReceiptTimeout):
+            store.refresh_session_turn_lease('owned', HOLDER, patience_s=0.08)
+        assert len(owner_calls.sent) == 2
+        assert store.failure == 'worker_receipt_timeout'
+        assert store._failure_retryable is False
+        with pytest.raises(WorkerPersistenceError, match='worker_receipt_timeout'):
+            store.release_session_turn_lease('owned', HOLDER)
+    finally:
+        store.failure = None
+        store.journal['pending'] = []
+        store.close()
 
 
 def test_a_call_past_its_deadline_never_dials_or_sends(owner, tmp_path):
