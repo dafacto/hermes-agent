@@ -95,10 +95,12 @@ def _fire(job_id, content, adapter, loop):
 
 
 async def _sent(adapter, content, times, timeout=10.0):
-    async def wait():
-        while sum(sent.endswith(content) for sent, _ in adapter.seen) < times:
-            await asyncio.sleep(0.02)
-    await asyncio.wait_for(wait(), timeout)
+    from tests.waiting import async_wait_until
+
+    await async_wait_until(
+        lambda: sum(sent.endswith(content) for sent, _ in adapter.seen) >= times,
+        timeout=timeout,
+    )
 
 
 async def _stop(runner):
@@ -229,7 +231,7 @@ async def test_a_reconnect_job_a_triggered_drains_job_b_row_without_a_identity(m
     runner = _multiplex_runner(monkeypatch, tmp_path, replacement)
     runner._profile_adapters["reviewer"] = {Platform.DISCORD: stale}
     await asyncio.to_thread(_ledger_row, "job-b", "report B", profile="reviewer")
-    await asyncio.sleep(0.1)  # past the (scaled) retry backoff
+    await asyncio.sleep(0.1)  # health: allow HX013 -- waiting past the scaled delivery-ledger retry backoff
 
     # Job A's send is the first to notice the bridge exited: the adapter runs the fatal handler in
     # the send's context (BasePlatformAdapter._notify_fatal_error → ensure_future).
