@@ -117,7 +117,9 @@ class WorkerCallDeadline(TimeoutError):
     """The caller's deadline expired before any request frame was sent to the owner.
 
     Nothing reached the owner and the journal entry is still next in order, so a later write
-    may replay the retained entry first (exact-retry) instead of staying poisoned.
+    may replay the retained entry first (exact-retry) instead of staying poisoned. A retained
+    renewal may replay after its authority; the owner's holder check fences successors and the
+    next write is normally the release.
     """
 
 
@@ -302,6 +304,18 @@ class WorkerRPC:
                                        close_timeout=1, max_size=8 * 1024 * 1024, proxy=None, ping_interval=None))
         return self.link
 
+    def _connect_by(self, deadline):
+        from hermes_cli.gateway_client import GatewayClientError
+        try:
+            return self._connection(deadline)
+        except WorkerCallDeadline:
+            raise
+        except (TimeoutError, OSError, GatewayClientError, WorkerOwnerUnavailable) as exc:
+            # Cut off by this call's deadline (discovery, identify, ticket or open): nothing was sent.
+            if time.monotonic() >= deadline:
+                raise WorkerCallDeadline('worker_call_deadline') from exc
+            raise
+
     def _drop(self, deadline=None):
         link, self.link = self.link, None
         if link is not None:
@@ -322,8 +336,8 @@ class WorkerRPC:
         """One call that ends by ``deadline`` (monotonic; None: upstream's receipt wait alone bounds
         it): the wait for this connection's lock, the redial (discovery, identify, ticket, open),
         the send, the receipt wait and the close are each cut to the time left. Out of time before
-        sending, it raises ``TimeoutError('worker_call_deadline')``; after sending, a receipt that
-        doesn't arrive in time is ``WorkerReceiptTimeout('worker_receipt_timeout')``."""
+        sending, it raises ``WorkerCallDeadline('worker_call_deadline')``; after sending, a receipt
+        that doesn't arrive in time is ``WorkerReceiptTimeout('worker_receipt_timeout')``."""
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -342,7 +356,7 @@ class WorkerRPC:
             request_id = self.request_id
             message = json.dumps({'jsonrpc': '2.0', 'id': request_id, 'method': method, 'params': params})
             try:
-                link = self._connection() if deadline is None else self._connection(deadline)
+                link = self._connection() if deadline is None else self._connect_by(deadline)
                 try:
                     if deadline is None:
                         link.send(request_id, message)
@@ -358,7 +372,7 @@ class WorkerRPC:
                         link.send(request_id, message)
                     else:
                         self._drop(deadline)
-                        link = self._connection(deadline)
+                        link = self._connect_by(deadline)
                         link.send(request_id, message, deadline)
                 patience = _worker_rpc_patience_s()
                 wait = patience if deadline is None else max(0.0, min(patience, deadline - time.monotonic()))
