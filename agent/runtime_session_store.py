@@ -175,17 +175,23 @@ class _OwnerLink:
             self.replies.put(exc)
 
     def send(self, request_id, message, deadline=None):
-        """Send one request; with ``deadline`` (monotonic) the send ends by then. A send still
-        blocked then (the owner not reading) is cut with the connection, never left running:
-        ``WorkerReceiptTimeout('worker_receipt_timeout')``, since part of the frame may have gone
-        and only the journal's exact retry may resend it."""
-        self.awaiting = request_id
+        """Send one request; with ``deadline`` (monotonic) the send ends by then. If the deadline
+        is already spent before sending, raises ``TimeoutError('worker_call_deadline')`` without
+        touching the socket. A send still blocked at the deadline (the owner not reading) is cut
+        with the connection, never left running: ``WorkerReceiptTimeout('worker_receipt_timeout')``,
+        since part of the frame may have gone and only the journal's exact retry may resend it."""
         if deadline is None:
+            self.awaiting = request_id
             self.ws.send(message)
             return
+        if time.monotonic() >= deadline:
+            raise TimeoutError('worker_call_deadline')
         with self.guard:
             if self.cut:
                 raise WorkerReceiptTimeout('worker_receipt_timeout')
+            if time.monotonic() >= deadline:
+                raise TimeoutError('worker_call_deadline')
+            self.awaiting = request_id
             self.send_by = deadline
             if self.watch is None:
                 # health: allow HX012 -- watches this socket's send deadline; reads no profile-scoped state
@@ -321,6 +327,8 @@ class WorkerRPC:
         if not _acquire_by(self.lock, deadline):
             raise TimeoutError('worker_call_deadline')
         try:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError('worker_call_deadline')
             self.request_id += 1
             request_id = self.request_id
             message = json.dumps({'jsonrpc': '2.0', 'id': request_id, 'method': method, 'params': params})
