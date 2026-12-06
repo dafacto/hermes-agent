@@ -108,7 +108,15 @@ async def _stop(runner):
     for wake in list(getattr(runner, "_flood_redelivery_wakes", {}).values()):
         wake.set()
     tasks = list(getattr(runner, "_flood_redelivery_tasks", {}).values())
-    await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 5)
+    if not tasks:
+        return
+    try:
+        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 2)
+    except TimeoutError:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 25)
 
 
 def _state(content):
