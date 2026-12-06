@@ -121,3 +121,60 @@ def test_a_send_the_owner_never_takes_ends_at_the_call_deadline(tmp_path, monkey
     error = outcome['error']
     assert isinstance(error, WorkerReceiptTimeout) and error.args == ('worker_receipt_timeout',)
     assert rpc.link is None
+
+
+class _SpyPeer:
+    """Fake control-socket peer recording socket operations in order."""
+
+    def __init__(self, reply=b'{"ok":true}\n'):
+        self.events = []
+        self.reply = reply
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def settimeout(self, value):
+        self.events.append(('settimeout', value))
+
+    def sendall(self, data):
+        self.events.append(('sendall', data))
+
+    def recv(self, size):
+        self.events.append(('recv', size))
+        reply, self.reply = self.reply, b''
+        return reply
+
+
+def test_private_control_query_with_deadline_never_sends_after_expiry(tmp_path, monkeypatch):
+    """LOW-3: when a caller passes an absolute deadline and connect consumes the remaining budget,
+    private_control_query raises GatewayClientError without calling sendall."""
+    from hermes_cli import gateway_client
+    import hermes_cli.gateway_runtime_discovery as discovery
+
+    clock = SimpleNamespace(now=100.0)
+    peer = _SpyPeer()
+
+    def slow_connect(home, timeout):
+        clock.now += 0.5  # connect finishes at/past the 0.2 s deadline
+        return peer
+
+    monkeypatch.setattr(gateway_client.time, 'monotonic', lambda: clock.now)
+    monkeypatch.setattr(discovery, 'connect_private', slow_connect)
+    with pytest.raises(gateway_client.GatewayClientError, match='Gateway bootstrap timed out'):
+        gateway_client.private_control_query(tmp_path, b'{"verb":"session-ticket"}\n', deadline=100.2)
+    assert peer.events == []
+
+
+def test_private_control_query_without_deadline_keeps_upstream_send_behaviour(tmp_path, monkeypatch):
+    """LOW-3: callers with no deadline keep upstream's exact send path (no settimeout before sendall)."""
+    from hermes_cli import gateway_client
+    import hermes_cli.gateway_runtime_discovery as discovery
+
+    peer = _SpyPeer()
+    monkeypatch.setattr(discovery, 'connect_private', lambda home, timeout: peer)
+    assert gateway_client.private_control_query(tmp_path, b'{"verb":"ping"}\n') == b'{"ok":true}\n'
+    assert peer.events[0] == ('sendall', b'{"verb":"ping"}\n')
+    assert peer.events[1][0] == 'settimeout'
