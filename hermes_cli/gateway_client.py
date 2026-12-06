@@ -294,6 +294,8 @@ def private_control_query(home: Path, request: bytes, timeout: float = 5) -> byt
     from hermes_cli.gateway_runtime_discovery import connect_private
     deadline = time.monotonic() + timeout
     with connect_private(home, timeout) as peer:
+        # The send shares the query's one timeout: it never starts a fresh window of its own.
+        peer.settimeout(max(0.001, deadline - time.monotonic()))
         peer.sendall(request)
         data = bytearray()
         while b"\n" not in data:
@@ -316,8 +318,17 @@ _UNKNOWN_TICKET_PARAMS = "PermissionError: invalid bootstrap parameters"
 _BINDING_REJECTED = "PermissionError: bootstrap binding rejected"
 
 
+def _ticket_wait(deadline) -> float:
+    """One ticket query's wait: 5 s, cut to what is left before the caller's ``deadline``."""
+    limit = 5.0 if deadline is None else min(5.0, deadline - time.monotonic())
+    if limit <= 0:
+        raise GatewayClientError("Gateway bootstrap timed out")
+    return limit
+
+
 def _session_ticket(home: Path, endpoint, *, purpose="interactive", scope=None, subject=None,
-                    refuse_restart_wait=False, via=None) -> str:
+                    refuse_restart_wait=False, via=None, deadline=None) -> str:
+    """``deadline`` (monotonic): the caller's own end, which the 5 s bootstrap wait never outlasts."""
     from hermes_cli.gateway_runtime import control_home_for
     from hermes_cli.gateway_runtime_discovery import DiscoveryError, _identify_response
     # A served secondary's ticket is minted by the multiplexer's socket, bound to the secondary.
@@ -330,7 +341,7 @@ def _session_ticket(home: Path, endpoint, *, purpose="interactive", scope=None, 
     params = {"profile_id": endpoint.profile_id, "instance_id": endpoint.instance_id, "purpose": purpose,
               **({"scope": scope} if scope else {}), **({"subject": subject} if subject else {}), **newer}
     request = json.dumps({"protocol": 1, "id": 1, "verb": "session-ticket", "params": params}).encode() + b"\n"
-    answer = private_control_query(home, request)
+    answer = private_control_query(home, request, _ticket_wait(deadline))
     refused = json.loads(answer.split(b"\n", 1)[0]) if newer else None
     if isinstance(refused, dict) and refused.get("error") == _UNKNOWN_TICKET_PARAMS:
         # An owner older than this client (the code on disk was updated under it) cannot hold the
@@ -338,7 +349,8 @@ def _session_ticket(home: Path, endpoint, *, purpose="interactive", scope=None, 
         for name in newer:
             del params[name]
         answer = private_control_query(home, json.dumps(
-            {"protocol": 1, "id": 1, "verb": "session-ticket", "params": params}).encode() + b"\n")
+            {"protocol": 1, "id": 1, "verb": "session-ticket", "params": params}).encode() + b"\n",
+            _ticket_wait(deadline))
     reply = json.loads(answer.split(b"\n", 1)[0])
     if isinstance(reply, dict) and reply.get("error") == _BINDING_REJECTED:
         # The owner does not serve this profile (a parked or standalone one): its final answer,
