@@ -333,7 +333,7 @@ class DurableTurnLease:
             )
             return None
         logger.warning(
-            "Failed to refresh session turn lease: %s", self._current_session_id(), exc_info=True,
+            "Failed to refresh session turn lease: %s", self._current_session_id(), exc_info=exc,
         )
         self._interrupt_turn(
             "Session turn lease could not be refreshed; stopping to protect the transcript."
