@@ -307,6 +307,49 @@ class DetachedRPC:
             return self.channel.await_reattach(seen)
         return self.channel.await_reattach(seen, deadline=deadline)
 
+    def _dispatch_once(self, deadline, method, seen, params):
+        if method == 'worker.persist':
+            if deadline is None:
+                return self.rpc(method, _attachment=seen, **params)
+            return self.rpc.call_by(deadline, method, _attachment=seen, **params)
+        if deadline is None:
+            return self.rpc(method, **params)
+        return self.rpc.call_by(deadline, method, **params)
+
+    def _retry_after_error(self, exc, *, method, params, seen, reattached_at, recovered_stale_epoch, deadline):
+        if method not in _RETRY_METHODS:
+            return False, recovered_stale_epoch
+        if deadline is not None and time.monotonic() >= deadline:
+            return False, recovered_stale_epoch
+        if isinstance(exc, WorkerPersistenceError) and str(exc) in {
+            'stale_epoch', 'stale_generation', 'permission_denied',
+            'admission_conflict', 'not_found', 'invalid_params',
+        }:
+            # A successor can expose RPC before confirming this worker's control channel.
+            # apply_worker_receipt checks the owner epoch before any mutation or receipt,
+            # so a stale_epoch refusal had no effect; only a verified newer-epoch handoff
+            # permits one retry of the exact same pending worker.persist entry.
+            if (str(exc) != 'stale_epoch' or recovered_stale_epoch
+                    or not self._await_reattach(seen, deadline)):
+                return False, recovered_stale_epoch
+            with self.channel.lock:
+                if self.channel.epoch is None or self.channel.epoch <= params['epoch']:
+                    return False, recovered_stale_epoch
+            return True, True
+        if isinstance(exc, (WorkerOwnerStarting, WorkerOwnerUnreachable)) and reattached_at is not None:
+            startup_deadline = reattached_at + REATTACH_SERVE_SECONDS
+            if deadline is not None:
+                startup_deadline = min(startup_deadline, deadline)
+            left = startup_deadline - time.monotonic()
+            if left > 0:
+                time.sleep(min(1.0, left))
+                if time.monotonic() < startup_deadline:
+                    return True, recovered_stale_epoch
+        # Outside the pre-send startup case, a previous attachment is not
+        # evidence this attempt reached a different owner. Retry only after
+        # a new attachment relative to this attempt's snapshot.
+        return self._await_reattach(seen, deadline), recovered_stale_epoch
+
     def __call__(self, method, **params):
         return self.call_by(None, method, **params)
 
@@ -330,50 +373,16 @@ class DetachedRPC:
                 if epoch is not None:
                     params = {**params, 'epoch': epoch}
             try:
-                if method == 'worker.persist':
-                    if deadline is None:
-                        return self.rpc(method, _attachment=seen, **params)
-                    return self.rpc.call_by(deadline, method, _attachment=seen, **params)
-                if deadline is None:
-                    return self.rpc(method, **params)
-                return self.rpc.call_by(deadline, method, **params)
+                return self._dispatch_once(deadline, method, seen, params)
             except WorkerOwnerChanged:
                 # No frame was sent; take the new coherent epoch/attachment snapshot.
                 continue
             except Exception as exc:  # health: allow BLE001 -- re-raised unless the owner provably restarted
-                if method not in _RETRY_METHODS:
-                    raise
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise
-                if isinstance(exc, WorkerPersistenceError) and str(exc) in {
-                    'stale_epoch', 'stale_generation', 'permission_denied',
-                    'admission_conflict', 'not_found', 'invalid_params',
-                }:
-                    # A successor can expose RPC before confirming this worker's control channel.
-                    # apply_worker_receipt checks the owner epoch before any mutation or receipt,
-                    # so a stale_epoch refusal had no effect; only a verified newer-epoch handoff
-                    # permits one retry of the exact same pending worker.persist entry.
-                    if (str(exc) != 'stale_epoch' or recovered_stale_epoch
-                            or not self._await_reattach(seen, deadline)):
-                        raise
-                    with self.channel.lock:
-                        if self.channel.epoch is None or self.channel.epoch <= params['epoch']:
-                            raise
-                    recovered_stale_epoch = True
-                    continue
-                if isinstance(exc, (WorkerOwnerStarting, WorkerOwnerUnreachable)) and reattached_at is not None:
-                    startup_deadline = reattached_at + REATTACH_SERVE_SECONDS
-                    if deadline is not None:
-                        startup_deadline = min(startup_deadline, deadline)
-                    left = startup_deadline - time.monotonic()
-                    if left > 0:
-                        time.sleep(min(1.0, left))
-                        if time.monotonic() < startup_deadline:
-                            continue
-                # Outside the pre-send startup case, a previous attachment is not
-                # evidence this attempt reached a different owner. Retry only after
-                # a new attachment relative to this attempt's snapshot.
-                if not self._await_reattach(seen, deadline):
+                retry, recovered_stale_epoch = self._retry_after_error(
+                    exc, method=method, params=params, seen=seen, reattached_at=reattached_at,
+                    recovered_stale_epoch=recovered_stale_epoch, deadline=deadline,
+                )
+                if not retry:
                     raise
 
 
