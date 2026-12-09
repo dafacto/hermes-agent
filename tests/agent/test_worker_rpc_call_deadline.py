@@ -69,7 +69,9 @@ class _DeafOwner:
                 request += conn.recv(4096)
             key = next(line.split(b':', 1)[1].strip() for line in request.split(b'\r\n')
                        if line.lower().startswith(b'sec-websocket-key:'))
-            accept = base64.b64encode(hashlib.sha1(key + b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest())
+            accept = base64.b64encode(
+                hashlib.sha1(key + b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11', usedforsecurity=False).digest()
+            )
             conn.sendall(b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
                          b'Sec-WebSocket-Accept: ' + accept + b'\r\n\r\n')
 

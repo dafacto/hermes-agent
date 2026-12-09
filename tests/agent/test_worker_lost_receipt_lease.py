@@ -503,17 +503,23 @@ def test_identify_running_past_deadline_stays_retryable_and_allows_release_in_or
         rpc.close()
 
 
-def test_unknown_outcome_followed_by_redial_deadline_stays_sticky(owner_db, tmp_path):
+def test_unknown_outcome_followed_by_redial_deadline_stays_sticky(owner_db, monkeypatch, tmp_path):
     """If attempt 0 was sent and lost its receipt (outcome unknown), a later resend hitting the
     call deadline must keep the failure sticky instead of marking it retryable."""
     db, scope = owner_db
+    clock = SimpleNamespace(now=1000.0)
+
+    def sleep(seconds):
+        clock.now += seconds
+
+    monkeypatch.setattr(store_module, 'time', SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep))
     owner_calls = _OwnerCalls(
-        db, ['lost_reply', WorkerCallDeadline('worker_call_deadline')], delay_s=0.05,
+        db, ['lost_reply', WorkerCallDeadline('worker_call_deadline')],
     )
     store = RuntimeSessionStore(owner_calls, scope, tmp_path / 'outbox')
     try:
         with pytest.raises(WorkerReceiptTimeout):
-            store.refresh_session_turn_lease('owned', HOLDER, patience_s=0.08)
+            store.refresh_session_turn_lease('owned', HOLDER, patience_s=0.5)
         assert len(owner_calls.sent) == 2
         assert store.failure == 'worker_receipt_timeout'
         assert store._failure_retryable is False
