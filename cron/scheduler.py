@@ -2544,6 +2544,8 @@ def run_job(
         # side-effect-free (model never reached, or session storage locked before any
         # tool ran) so bookkeeping can re-run instead of waiting a full period.
         try:
+            from cron.failure_alert_threshold import record_exception_alert_metadata
+            record_exception_alert_metadata(job, e)
             from cron.unreachable_retry import flag_transient_retry_failure
             flag_transient_retry_failure(job, e, agent, result)
             # Provider usage window closed for a known duration (cron/quota_hold.py): flag it so the
@@ -3362,6 +3364,8 @@ def _run_one_job_body(
             and not isinstance(e, _FireClaimLostDuringSideEffect)
             and not _fire_claim_ownership_lost()
         ):
+            from cron.failure_alert_threshold import record_exception_alert_metadata
+            record_exception_alert_metadata(job, e)
             delivery_error, delivery_outcome = _deliver_crash_failure(
                 job, _err_text, adapters=adapters, loop=loop)
         try:

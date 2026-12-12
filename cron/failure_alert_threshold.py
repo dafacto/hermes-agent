@@ -59,10 +59,12 @@ IMMEDIATE_ALERT_FAILOVER_REASONS: frozenset[str] = frozenset({
     "ssl_cert_verification",
 })
 
-# Non-HTTP credential/auth error strings (e.g. AuthError when preflight is off
-# or fallback is exhausted) that arrive without an HTTP 401/403 status code.
+# Concrete credential/login hints required to treat an ``auth`` classification
+# (or plain text without a structured AuthError) as a non-transient failure.
+# Bare HTTP 403 / "forbidden" / "unauthorized" (e.g. a transient CDN/WAF 403)
+# and generic "AuthError:" prefixes (which also wrap retryable OAuth/portal
+# network errors) are deliberately excluded.
 IMMEDIATE_ALERT_AUTH_PATTERNS: tuple[str, ...] = (
-    "autherror:",
     "no credentials stored",
     "credentials missing",
     "credential missing",
@@ -70,7 +72,26 @@ IMMEDIATE_ALERT_AUTH_PATTERNS: tuple[str, ...] = (
     "not logged in",
     "api key not set",
     "missing api key",
+    "invalid api key",
+    "invalid_api_key",
+    "incorrect api key provided",
+    "api key not valid",
+    "api_key_invalid",
+    "token expired",
+    "token revoked",
+    "invalid token",
+    "access token has been revoked",
+    "gateway_auth_failed",
+    "authentication failed",
 )
+
+# AuthError codes that represent temporary upstream/network unavailability
+# rather than a broken credential (even when ``retryable`` is left None).
+_TRANSIENT_AUTH_ERROR_CODES: frozenset[str] = frozenset({
+    "temporarily_unavailable",
+    "upstream_blocked",
+    "qwen_refresh_unreachable",
+})
 
 _STALL_TIMEOUT_RE = re.compile(r"idle for \d+s\s*\(limit \d+s\)")
 
@@ -169,6 +190,39 @@ def resolve_failure_alert_after(job: dict[str, Any]) -> int:
     return global_failure_alert_after()
 
 
+def is_transient_auth_error(exc: BaseException) -> bool:
+    """True when an ``AuthError`` reflects a temporary upstream/network/rate-limit condition
+    rather than a missing, expired, or revoked credential."""
+    from cron.scheduler_preflight import _is_transient_provider_resolve_error
+    from hermes_cli.auth import AuthError, is_rate_limited_auth_error
+
+    if not isinstance(exc, AuthError):
+        return False
+    if getattr(exc, "retryable", None) is True or is_rate_limited_auth_error(exc):
+        return True
+    if str(getattr(exc, "code", "") or "").strip() in _TRANSIENT_AUTH_ERROR_CODES:
+        return True
+    return _is_transient_provider_resolve_error(exc)
+
+
+def record_exception_alert_metadata(job: dict[str, Any], exc: BaseException) -> None:
+    """Inspect *exc* (and its cause chain) for a structured ``AuthError`` and stamp the
+    transient/immediate verdict on the in-flight *job* dict."""
+    from hermes_cli.auth import AuthError
+
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, AuthError):
+            if is_transient_auth_error(cur):
+                job["_auth_error_transient"] = True
+            else:
+                job["_auth_error_immediate"] = True
+            return
+        cur = cur.__cause__ or cur.__context__
+
+
 def immediate_failure_class(
     job: dict[str, Any],
     error: Any,
@@ -181,6 +235,10 @@ def immediate_failure_class(
         return "blocked_config"
     if job.get("_prompt_injection_blocked"):
         return "prompt_injection_blocked"
+    if job.get("_auth_error_immediate"):
+        return "auth"
+    if job.get("_auth_error_transient"):
+        return None
     text = str(error or "").strip()
     if not text or agent_declared:
         return None
@@ -191,18 +249,19 @@ def immediate_failure_class(
         return None
     from cron.scheduler_failure_copy import classify_cron_failure_reason
 
+    has_cred_hint = any(p in lower for p in IMMEDIATE_ALERT_AUTH_PATTERNS)
     reason = classify_cron_failure_reason(text)
+    if reason == "auth":
+        # Bare HTTP 403 / "unauthorized" (e.g. a transient CDN/WAF 403) stays gated
+        # unless the text also carries a concrete credential/login hint.
+        return "auth" if has_cred_hint else None
     if job.get("no_agent"):
-        if reason in {"auth", "auth_permanent"}:
+        if reason == "auth_permanent":
             return reason
-        if any(p in lower for p in IMMEDIATE_ALERT_AUTH_PATTERNS):
-            return "auth"
-        return None
+        return "auth" if has_cred_hint else None
     if reason in IMMEDIATE_ALERT_FAILOVER_REASONS:
         return reason
-    if any(p in lower for p in IMMEDIATE_ALERT_AUTH_PATTERNS):
-        return "auth"
-    return None
+    return "auth" if has_cred_hint else None
 
 
 def should_withhold_failure_alert(

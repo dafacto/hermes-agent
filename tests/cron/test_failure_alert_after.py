@@ -547,3 +547,113 @@ def test_normalization_and_doctor_validation():
     issues = _cron_doctor_issues_for_job(corrupt_job)
     assert any("failure_alert_after" in issue for issue in issues)
 
+
+# ── Review round 1: transient vs real auth errors (MEDIUM 1) ───────────────
+
+
+@pytest.mark.parametrize("error_text", [
+    "AuthError: token refresh failed: Connection timed out",
+    "HTTP 403 Forbidden",
+    "Script exited with code 1: HTTP 403 Forbidden (CDN challenge)",
+    "RuntimeError: unauthorized",
+])
+def test_transient_auth_and_bare_403_unauthorized_are_withheld(error_text):
+    """Retryable/network AuthError text, bare 403 Forbidden, and bare 'unauthorized' without a
+    credential hint must be withheld under N=3 rather than alerting immediately."""
+    from cron.failure_alert_threshold import should_withhold_failure_alert
+
+    job = _make_job(failure_alert_after=3, failure_streak=0)
+    assert should_withhold_failure_alert(job, error_text) is True, error_text
+    script_job = _make_job(failure_alert_after=3, no_agent=True, failure_streak=0)
+    assert should_withhold_failure_alert(script_job, error_text) is True, error_text
+
+
+def test_structured_auth_error_retryable_vs_credential_failure(monkeypatch, tmp_path, cron_owner):
+    """Structured AuthError.retryable / transient refresh codes are withheld under N=3, whereas
+    a non-retryable credential AuthError alerts immediately on run 1."""
+    from hermes_cli.auth_constants import AuthError
+
+    _point_stores(monkeypatch, tmp_path)
+    transient_exceptions = [
+        # Nous Portal 5xx (auth_nous.py:794)
+        AuthError(
+            "Nous Portal is temporarily unavailable (HTTP 503).",
+            provider="nous", code="temporarily_unavailable", retryable=True,
+        ),
+        # Nous Portal edge firewall challenge (auth_nous.py:805)
+        AuthError(
+            "Nous Portal's edge firewall challenged the token refresh (HTTP 403, "
+            "x-vercel-mitigated=deny). Credentials kept; try again shortly.",
+            provider="nous", code="upstream_blocked", retryable=True,
+        ),
+        # Qwen OAuth refresh network failure (auth_qwen.py:76)
+        AuthError(
+            "Qwen OAuth refresh failed: Connection timed out",
+            provider="qwen", code="qwen_refresh_unreachable",
+        ),
+    ]
+
+    for idx, exc in enumerate(transient_exceptions):
+        deliveries: list[tuple[str, bool]] = []
+        job = _make_job(id=f"transient-auth-{idx}", name=f"transient auth {idx}", failure_alert_after=3)
+        with cron_jobs.use_cron_store(tmp_path):
+            cron_jobs.save_jobs([job])
+            stored = cron_jobs.get_job(job["id"])
+
+            def fake_deliver_result(jb, content, adapters=None, loop=None, *, for_failure=False):
+                deliveries.append((content, bool(for_failure)))
+
+            mcp_target = (
+                "tools.mcp.discovery.discover_mcp_tools"
+                if importlib.util.find_spec("tools.mcp.discovery") is not None
+                else "tools.mcp.manager.discover_mcp_tools"
+            )
+            with patch("cron.scheduler._hermes_home", tmp_path), \
+                 patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
+                 patch("hermes_cli.env_loader.load_hermes_dotenv"), \
+                 patch("hermes_cli.env_loader.reset_secret_source_cache"), \
+                 patch(mcp_target, return_value=[]), \
+                 patch("hermes_cli.runtime_provider.resolve_runtime_provider", side_effect=exc), \
+                 patch("cron.scheduler._deliver_result", side_effect=fake_deliver_result):
+                sched.run_one_job(dict(stored))
+                sched.drain_delivery_queue(adapters={}, loop=None)
+
+            assert deliveries == [], f"transient AuthError must be withheld: {exc!r}"
+
+    # Real non-retryable credential AuthError alerts immediately on run 1 even with
+    # preflight disabled and an opaque message lacking text keywords.
+    (tmp_path / "config.yaml").write_text(
+        "platforms:\n  slack:\n    enabled: true\n    token: xoxb-test\n"
+        "cron:\n  preflight: false\n"
+    )
+    real_exc = AuthError(
+        "Grant rejected by token endpoint.",
+        provider="nous", code="invalid_grant", relogin_required=True, retryable=False,
+    )
+    deliveries = []
+    job = _make_job(id="real-auth-err", name="real auth err", failure_alert_after=3)
+    with cron_jobs.use_cron_store(tmp_path):
+        cron_jobs.save_jobs([job])
+        stored = cron_jobs.get_job(job["id"])
+
+        def fake_deliver_result(jb, content, adapters=None, loop=None, *, for_failure=False):
+            deliveries.append((content, bool(for_failure)))
+
+        mcp_target = (
+            "tools.mcp.discovery.discover_mcp_tools"
+            if importlib.util.find_spec("tools.mcp.discovery") is not None
+            else "tools.mcp.manager.discover_mcp_tools"
+        )
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
+             patch("hermes_cli.env_loader.load_hermes_dotenv"), \
+             patch("hermes_cli.env_loader.reset_secret_source_cache"), \
+             patch(mcp_target, return_value=[]), \
+             patch("hermes_cli.runtime_provider.resolve_runtime_provider", side_effect=real_exc), \
+             patch("cron.scheduler._deliver_result", side_effect=fake_deliver_result):
+            sched.run_one_job(dict(stored))
+            sched.drain_delivery_queue(adapters={}, loop=None)
+
+        assert len(deliveries) == 1, "real credential AuthError must alert immediately on run 1"
+
+
