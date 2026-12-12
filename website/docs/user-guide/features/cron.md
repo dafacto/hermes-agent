@@ -690,10 +690,11 @@ cron:
   (effective `failure_alert_after` is `1`), no recovery notice is sent —
   default behaviour for non-opted-in jobs is unchanged.
 
-**Persistence across restarts:** `failure_streak` and `failure_alert_sent`
-persist in `jobs.json`, and incidents persist in `cron/executions.db`, so both
-the consecutive count and the recovery-notice gate survive a gateway restart
-and reset cleanly on the next successful run.
+**Persistence across restarts:** `failure_streak`, `failure_alert_streak`
+(scheduled failures for opted-in jobs), and `failure_alert_sent` persist in
+`jobs.json`, and incidents persist in `cron/executions.db`, so both the
+consecutive count and the recovery-notice gate survive a gateway restart and
+reset cleanly on the next successful run.
 
 **Non-transient failures alert immediately (regardless of `N`):**
 
@@ -731,12 +732,15 @@ non-zero script exits.
   `failure_streak`. Withheld runs send no nudge; when the Nth run alerts and
   `failure_streak >= failure_nudge_threshold`, the delivered alert carries the
   review nudge.
-- **Automatic unreachable re-runs (`retry_unreachable`):** Both gates apply
-  independently. While an automatic re-run rung is pending, `retry_unreachable`
-  suppresses the interim failure notice even if `failure_streak` has reached
-  `N`; once the retry ladder is exhausted (or ineligible, as for script and
-  monitor jobs), `failure_alert_after` still withholds until `failure_streak`
-  reaches `N`.
+- **Automatic unreachable re-runs (`retry_unreachable`):** `failure_alert_after`
+  counts **scheduled runs only**, not `retry_unreachable` automatic re-runs — so
+  a single unreachable episode (one scheduled fire plus its 5m/15m/30m ladder
+  re-runs) counts as `1` toward `N`, while `failure_streak` keeps its existing
+  meaning for the review nudge. While a re-run rung is pending,
+  `retry_unreachable` suppresses the interim notice even if the scheduled count
+  has already reached `N`; once the retry ladder is exhausted (or ineligible, as
+  for script and monitor jobs), `failure_alert_after` still withholds until `N`
+  consecutive scheduled runs have failed.
 - **Operations script-job flap wrapper (`ops-flap-guard-2026-12-12.md`):** That
   wrapper runs *inside* a single script invocation — retrying in-run and
   exiting `0` while withholding transient errors. `failure_alert_after` is the

@@ -2844,14 +2844,15 @@ def _compose_run_delivery(
             deliver_content = ""
         else:
             from cron.failure_alert_threshold import (
-                resolve_failure_alert_after, should_withhold_failure_alert,
+                resolve_failure_alert_after, scheduled_failure_count,
+                should_withhold_failure_alert,
             )
             if should_withhold_failure_alert(
                 job, error, blocked_config=blocked_config, agent_declared=agent_declared,
             ):
                 logger.info(
-                    "Job '%s': withholding failure notice (%d/%d consecutive failures)",
-                    job["id"], int(job.get("failure_streak") or 0) + 1,
+                    "Job '%s': withholding failure notice (%d/%d consecutive scheduled failures)",
+                    job["id"], scheduled_failure_count(job),
                     resolve_failure_alert_after(job),
                 )
                 deliver_content = ""
@@ -3075,12 +3076,13 @@ def _deliver_crash_failure(
     if incident_acked:
         return None, "suppressed_acked"
     from cron.failure_alert_threshold import (
-        resolve_failure_alert_after, should_withhold_failure_alert,
+        resolve_failure_alert_after, scheduled_failure_count,
+        should_withhold_failure_alert,
     )
     if should_withhold_failure_alert(job, err_text):
         logger.info(
-            "Job '%s': withholding crash failure notice (%d/%d consecutive failures)",
-            job["id"], int(job.get("failure_streak") or 0) + 1,
+            "Job '%s': withholding crash failure notice (%d/%d consecutive scheduled failures)",
+            job["id"], scheduled_failure_count(job),
             resolve_failure_alert_after(job),
         )
         return None, "suppressed"

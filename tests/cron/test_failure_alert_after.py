@@ -657,3 +657,94 @@ def test_structured_auth_error_retryable_vs_credential_failure(monkeypatch, tmp_
         assert len(deliveries) == 1, "real credential AuthError must alert immediately on run 1"
 
 
+# ── Review round 1: retry_unreachable re-runs excluded from N (MEDIUM 2) ───
+
+
+def test_retry_unreachable_reruns_do_not_count_toward_threshold(monkeypatch, tmp_path, cron_owner):
+    """Automatic retry_unreachable re-runs increment failure_streak (preserving review-nudge
+    semantics) but must NOT count toward failure_alert_after=N: one unreachable episode (1
+    scheduled run + 3 ladder re-runs) counts as 1 scheduled failure, not 4."""
+    from cron.occurrences import scheduled_instant
+    from cron.unreachable_retry import STATE_KEY
+
+    _point_stores(monkeypatch, tmp_path)
+    deliveries: list[tuple[str, bool]] = []
+    job = _make_job(
+        id="retry-ladder-flap",
+        name="retry ladder job",
+        schedule={"kind": "interval", "minutes": 180, "display": "every 180m"},
+        failure_alert_after=3,
+    )
+
+    class _ConnectError(Exception):
+        pass
+
+    _ConnectError.__name__ = "ConnectError"
+
+    def _run_once(stored_job: dict, *, exc: Exception, is_ladder_rung: bool) -> None:
+        snap = dict(stored_job)
+        if is_ladder_rung:
+            snap["_scheduled_instant"] = scheduled_instant(snap[STATE_KEY]["at"])
+
+        def fake_deliver_result(jb, content, adapters=None, loop=None, *, for_failure=False):
+            deliveries.append((content, bool(for_failure)))
+
+        mcp_target = (
+            "tools.mcp.discovery.discover_mcp_tools"
+            if importlib.util.find_spec("tools.mcp.discovery") is not None
+            else "tools.mcp.manager.discover_mcp_tools"
+        )
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
+             patch("hermes_cli.env_loader.load_hermes_dotenv"), \
+             patch("hermes_cli.env_loader.reset_secret_source_cache"), \
+             patch(mcp_target, return_value=[]), \
+             patch("hermes_cli.runtime_provider.resolve_runtime_provider",
+                   return_value={
+                       "api_key": "test-key",
+                       "base_url": "https://example.invalid/v1",
+                       "provider": "openrouter",
+                       "api_mode": "chat_completions",
+                   }), \
+             patch("cron.scheduler._deliver_result", side_effect=fake_deliver_result), \
+             patch("run_agent.AIAgent") as mock_agent_cls:
+            mock_agent = MagicMock()
+            mock_agent.session_api_calls = 0
+            mock_agent.run_conversation.side_effect = exc
+            mock_agent_cls.return_value = mock_agent
+            sched.run_one_job(snap)
+            sched.drain_delivery_queue(adapters={}, loop=None)
+
+    with cron_jobs.use_cron_store(tmp_path):
+        cron_jobs.save_jobs([job])
+
+        # Episode 1: scheduled run 1 + 3 automatic re-runs (ladder exhausts on rung 3).
+        _run_once(cron_jobs.get_job(job["id"]), exc=_ConnectError("network unreachable"), is_ladder_rung=False)
+        assert deliveries == []
+        assert cron_jobs.get_job(job["id"])["failure_streak"] == 1
+        assert cron_jobs.get_job(job["id"]).get(STATE_KEY, {}).get("attempt") == 1
+
+        for expected_streak in (2, 3, 4):
+            _run_once(cron_jobs.get_job(job["id"]), exc=_ConnectError("network unreachable"), is_ladder_rung=True)
+            stored = cron_jobs.get_job(job["id"])
+            assert stored["failure_streak"] == expected_streak
+            assert deliveries == [], (
+                f"retry ladder rung (failure_streak={expected_streak}) must not alert under N=3"
+            )
+        # Ladder exhausted and cleared; only 1 scheduled run failed so far.
+        stored = cron_jobs.get_job(job["id"])
+        assert STATE_KEY not in stored
+        assert stored.get("failure_alert_streak") == 1
+
+        # Episode 2 (scheduled run 2): still withheld (2/3).
+        _run_once(stored, exc=RuntimeError("ConnectTimeout: blip 2"), is_ladder_rung=False)
+        assert deliveries == []
+        assert cron_jobs.get_job(job["id"]).get("failure_alert_streak") == 2
+
+        # Episode 3 (scheduled run 3): reaches N=3 -> alerts once.
+        _run_once(cron_jobs.get_job(job["id"]), exc=RuntimeError("ConnectTimeout: blip 3"), is_ladder_rung=False)
+        assert len(deliveries) == 1
+        assert cron_jobs.get_job(job["id"]).get("failure_alert_streak") == 3
+
+
+

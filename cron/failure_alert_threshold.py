@@ -27,6 +27,7 @@ logger = logging.getLogger("cron.scheduler")
 
 FIELD_NAME = "failure_alert_after"
 ALERT_SENT_FIELD = "failure_alert_sent"
+ALERT_STREAK_FIELD = "failure_alert_streak"
 DEFAULT_FAILURE_ALERT_AFTER = 1
 
 # Single source of truth for non-transient provider/API failure classes that
@@ -264,6 +265,46 @@ def immediate_failure_class(
     return "auth" if has_cred_hint else None
 
 
+def scheduled_failure_count(job: dict[str, Any]) -> int:
+    """Consecutive failed scheduled runs including this run (excluding ``retry_unreachable``
+    re-runs). Falls back to ``failure_streak`` when ``failure_alert_streak`` is absent."""
+    from cron.unreachable_retry import is_retry_run
+
+    raw_base = job.get(ALERT_STREAK_FIELD) if ALERT_STREAK_FIELD in job else job.get("failure_streak")
+    base = int(raw_base or 0)
+    return base if is_retry_run(job) else base + 1
+
+
+def update_threshold_streak_on_run(
+    job: dict[str, Any],
+    *,
+    success: bool,
+    cancelled: bool,
+    ladder_rung: bool,
+    prior_streak: int,
+) -> None:
+    """Advance or clear ``failure_alert_streak`` on *job* without altering ``failure_streak``.
+
+    Only persists ``failure_alert_streak`` when the effective threshold is > 1 so default
+    (threshold-1) jobs gain no new persisted keys.
+    """
+    if success:
+        job.pop(ALERT_STREAK_FIELD, None)
+        return
+    if cancelled:
+        return
+    if resolve_failure_alert_after(job) <= 1:
+        job.pop(ALERT_STREAK_FIELD, None)
+        return
+    if prior_streak == 0:
+        base = 0
+    elif ALERT_STREAK_FIELD in job:
+        base = int(job.get(ALERT_STREAK_FIELD) or 0)
+    else:
+        base = prior_streak
+    job[ALERT_STREAK_FIELD] = base if ladder_rung else base + 1
+
+
 def should_withhold_failure_alert(
     job: dict[str, Any],
     error: Any,
@@ -275,8 +316,8 @@ def should_withhold_failure_alert(
     threshold = resolve_failure_alert_after(job)
     if threshold <= 1:
         return False
-    # Delivery runs BEFORE mark_job_run increments failure_streak, so +1 is this run.
-    streak = int(job.get("failure_streak") or 0) + 1
+    # Delivery runs BEFORE mark_job_run updates streaks; exclude retry_unreachable re-runs.
+    streak = scheduled_failure_count(job)
     if streak >= threshold:
         return False
     return immediate_failure_class(
@@ -348,7 +389,7 @@ def maybe_deliver_recovery_notice(
     ) == "local":
         return
 
-    prior_failures = int(job.get("failure_streak") or 1)
+    prior_failures = int(job.get(ALERT_STREAK_FIELD) or job.get("failure_streak") or 1)
     notice = recovery_notice(job.get("name") or job["id"], job["id"], prior_failures)
     execution_id = job.get("execution_id")
     if execution_id and not job.get("no_agent"):
