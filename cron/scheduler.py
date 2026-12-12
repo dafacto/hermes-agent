@@ -413,6 +413,17 @@ def _mark_failure_alert_delivered(job_id: Optional[str], *, delivered: bool = Tr
     mark_failure_alert_delivered(job_id)
 
 
+def _failure_alert_mark_kwarg(job: dict, delivery_outcome: Optional[str]) -> dict:
+    """``{"failure_alert_delivered": True}`` when *job* opts into threshold > 1 and delivered."""
+    from cron.failure_alert_threshold import should_record_failure_alert_delivered
+
+    return (
+        {"failure_alert_delivered": True}
+        if should_record_failure_alert_delivered(job, delivery_outcome)
+        else {}
+    )
+
+
 class CronPromptInjectionBlocked(Exception):
     """Raised by _build_job_prompt when the assembled prompt (incl. runtime-loaded skill content,
     unseen by create-time scanning) trips the injection scanner; run_job turns it into a clean
@@ -1370,8 +1381,6 @@ def drain_delivery_queue(adapters, loop) -> int:
         if (not error and queued_for_failure
                 and not queued_job.get("_notification_all_targets_suppressed")):
             _mark_incident_alerted(queued_job.get("_failure_incident_id"))
-            if not queued_job.get("_recovery_notice"):
-                _mark_failure_alert_delivered(queued_job.get("id"))
         return error
 
     return drain(send)
@@ -2742,6 +2751,7 @@ def run_one_job(
                     **({"expected_fire_owner": owner} if owner else {}),
                     # A ladder re-run's occurrence already counted toward repeat.
                     **({"ladder_rung": True} if is_retry_run(job) else {}),
+                    **_failure_alert_mark_kwarg(job, delivery_outcome),
                 )
             finally:
                 finish_execution(
@@ -3384,8 +3394,8 @@ def _run_one_job_body(
                 if is_retry_run(job):
                     # A crashed ladder re-run: its occurrence already counted toward repeat.
                     mark_kwargs["ladder_rung"] = True
+                mark_kwargs.update(_failure_alert_mark_kwarg(job, delivery_outcome))
                 mark_job_run(job["id"], False, _err_text, **mark_kwargs)
-                _mark_failure_alert_delivered(job["id"], delivered=delivery_outcome == "delivered")
         except Exception as record_err:
             # Never let bookkeeping mask the original interruption.
             logger.error("Failed to record interrupted run for job %s: %s", job["id"], record_err)

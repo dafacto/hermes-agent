@@ -42,9 +42,8 @@ def record_unknown_worker_outcome(
                 expected_fire_owner=owner,
                 # A ladder re-run's occurrence already counted toward repeat.
                 **({"ladder_rung": True} if is_retry_run(job) else {}),
+                **scheduler._failure_alert_mark_kwarg(job, delivery_outcome),
             )
-            if delivery_outcome == "delivered":
-                scheduler._mark_failure_alert_delivered(job["id"])
     return True
 
 

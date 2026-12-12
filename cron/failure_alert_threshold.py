@@ -282,27 +282,35 @@ def update_threshold_streak_on_run(
     cancelled: bool,
     ladder_rung: bool,
     prior_streak: int,
+    failure_alert_delivered: bool = False,
 ) -> None:
-    """Advance or clear ``failure_alert_streak`` on *job* without altering ``failure_streak``.
+    """Advance or clear ``failure_alert_streak`` and ``failure_alert_sent`` atomically inside
+    ``mark_job_run`` without altering ``failure_streak``.
 
-    Only persists ``failure_alert_streak`` when the effective threshold is > 1 so default
-    (threshold-1) jobs gain no new persisted keys.
+    Default (threshold-1) jobs never persist ``failure_alert_streak`` or ``failure_alert_sent``.
+    When a new failing streak starts (``prior_streak == 0``), any stale ``failure_alert_sent``
+    marker is cleared before recording this run's delivery state.
     """
     if success:
         job.pop(ALERT_STREAK_FIELD, None)
+        job.pop(ALERT_SENT_FIELD, None)
         return
     if cancelled:
         return
     if resolve_failure_alert_after(job) <= 1:
         job.pop(ALERT_STREAK_FIELD, None)
+        job.pop(ALERT_SENT_FIELD, None)
         return
     if prior_streak == 0:
+        job.pop(ALERT_SENT_FIELD, None)
         base = 0
     elif ALERT_STREAK_FIELD in job:
         base = int(job.get(ALERT_STREAK_FIELD) or 0)
     else:
         base = prior_streak
     job[ALERT_STREAK_FIELD] = base if ladder_rung else base + 1
+    if failure_alert_delivered:
+        job[ALERT_SENT_FIELD] = True
 
 
 def should_withhold_failure_alert(
@@ -325,11 +333,16 @@ def should_withhold_failure_alert(
     ) is None
 
 
+def should_record_failure_alert_delivered(job: dict[str, Any], delivery_outcome: Optional[str]) -> bool:
+    """True when a delivered failure alert should persist ``failure_alert_sent`` on *job*."""
+    return delivery_outcome == "delivered" and resolve_failure_alert_after(job) > 1
+
+
 def mark_failure_alert_delivered(job_id: Optional[str]) -> bool:
     """Durably record that a failure alert actually left the process for the active failing streak.
 
-    Only arms ``failure_alert_sent`` while ``failure_streak > 0`` so a late queue drain after a
-    subsequent green run can never arm a stale recovery notice.
+    Only arms ``failure_alert_sent`` when effective threshold > 1 and ``failure_streak > 0`` so
+    default jobs gain no new persisted state and a late drain after recovery cannot arm a stale flag.
     """
     if not job_id:
         return False
@@ -337,7 +350,7 @@ def mark_failure_alert_delivered(job_id: Optional[str]) -> bool:
         from cron.jobs import _with_job, save_jobs
 
         def apply(jobs, _i, job):
-            if int(job.get("failure_streak") or 0) <= 0:
+            if resolve_failure_alert_after(job) <= 1 or int(job.get("failure_streak") or 0) <= 0:
                 return False
             if job.get(ALERT_SENT_FIELD):
                 return True
@@ -396,10 +409,17 @@ def maybe_deliver_recovery_notice(
         from cron.delivery_queue import enqueue
 
         queued_job = {**job, "_recovery_notice": True}
-        with fence.side_effect_fence() as owns_delivery:
-            if not owns_delivery:
-                raise scheduler._FireClaimLostDuringSideEffect
-            enqueue(f"{execution_id}:recovery", queued_job, notice, for_failure=True)
+        try:
+            with fence.side_effect_fence() as owns_delivery:
+                if not owns_delivery:
+                    raise scheduler._FireClaimLostDuringSideEffect
+                enqueue(f"{execution_id}:recovery", queued_job, notice, for_failure=True)
+        except scheduler._FireClaimLostDuringSideEffect:
+            raise
+        except Exception:
+            logger.warning(
+                "Recovery notice enqueue failed for job %s", job["id"], exc_info=True,
+            )
         return
 
     try:
