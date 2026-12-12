@@ -984,6 +984,101 @@ def test_cron_list_shows_inherited_global_threshold(tmp_path, monkeypatch, capsy
     assert "after 1 failure (immediate)" in out
 
 
+# ── Review round 2: H1 blank answers (scheduler + receipt replay; N=1 unchanged) ──
+
+
+def test_blank_answers_alert_at_threshold_on_scheduler_and_replay_while_default_stays_silent(
+    monkeypatch, tmp_path, cron_owner,
+):
+    """Opted-in jobs (N>1) classify blank answers as failures BEFORE delivery composition on
+    both the normal scheduler path and receipt replay; N=1 keeps exact legacy silence."""
+    import json
+    from cron.executions import create_execution
+    from cron.scheduler_authority import journal_path, reconcile_pending
+
+    _point_stores(monkeypatch, tmp_path)
+
+    # 1. Scheduler path, N=2: two blank answers -> alert on run 2, then recovery on run 3.
+    deliveries: list[tuple[str, bool]] = []
+    job = _make_job(id="blank-opted-in", name="blank opted in", failure_alert_after=2)
+    with cron_jobs.use_cron_store(tmp_path):
+        cron_jobs.save_jobs([job])
+        _run_agent_tick(job["id"], tmp_path, deliveries, final_response="   \n\t ")
+        assert deliveries == []
+        assert cron_jobs.get_job(job["id"])["failure_streak"] == 1
+
+        _run_agent_tick(job["id"], tmp_path, deliveries, final_response="   ")
+        assert len(deliveries) == 1
+        assert deliveries[0][1] is True
+        assert cron_jobs.get_job(job["id"])["failure_streak"] == 2
+
+        _run_agent_tick(job["id"], tmp_path, deliveries, final_response="[SILENT]")
+        assert len(deliveries) == 2
+        assert "working again" in deliveries[1][0].lower()
+
+    # 2. Receipt replay path (reconcile_pending), N=2: blank answer on 2nd failure alerts.
+    replay_deliveries: list[tuple[str, bool]] = []
+    replay_job = _make_job(
+        id="blank-replay", name="blank replay", failure_alert_after=2,
+        failure_streak=1,
+    )
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    with cron_jobs.use_cron_store(tmp_path):
+        cron_jobs.save_jobs([replay_job])
+        exec_id = create_execution(replay_job["id"], source="direct")["id"]
+        jpath = journal_path(replay_job["id"], exec_id)
+        jpath.parent.mkdir(parents=True, exist_ok=True)
+        jpath.write_text(json.dumps({
+            "params": {"job_id": replay_job["id"], "request_id": exec_id, "extra_prompt": None},
+            "receipt": {"session_id": "s1", "admission_id": "a1"},
+        }))
+        fake_state = {
+            "status": "terminal",
+            "result": [True, "# out\n", "   \n", None],
+            "job": dict(replay_job),
+            "job_flags": {},
+        }
+
+        class _FakeClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def rpc(self, method, **kwargs):
+                assert method == "cron.recover"
+                return fake_state
+
+        def fake_deliver_result(jb, content, adapters=None, loop=None, *, for_failure=False):
+            replay_deliveries.append((content, bool(for_failure)))
+
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
+             patch("cron.executions.execution_owner_live", return_value=False), \
+             patch("gateway.session_cron.owner_for_home", return_value=None), \
+             patch("hermes_cli.gateway_client.connect_gateway", return_value=_FakeClient()), \
+             patch("cron.scheduler._deliver_result", side_effect=fake_deliver_result):
+            reconcile_pending(allow_connect=True)
+            sched.drain_delivery_queue(adapters={}, loop=None)
+
+        assert len(replay_deliveries) == 1
+        assert replay_deliveries[0][1] is True
+        assert cron_jobs.get_job(replay_job["id"])["failure_streak"] == 2
+
+    # 3. Default N=1 job: blank answer keeps exact legacy behaviour (silent, last_status="error").
+    default_deliveries: list[tuple[str, bool]] = []
+    default_job = _make_job(id="blank-default", name="blank default")
+    with cron_jobs.use_cron_store(tmp_path):
+        cron_jobs.save_jobs([default_job])
+        _run_agent_tick(default_job["id"], tmp_path, default_deliveries, final_response="   ")
+        assert default_deliveries == []
+        stored = cron_jobs.get_job(default_job["id"])
+        assert stored["last_status"] == "error"
+        assert stored["failure_streak"] == 1
+
+
+
 
 
 

@@ -2995,6 +2995,9 @@ def _save_compose_deliver(
             "(tool subprocess was killed mid-flight)."
         )
 
+    from cron.scheduler_bookkeeping import fail_empty_response_if_threshold_enabled
+    fail_empty_response_if_threshold_enabled(d, final_response)
+
     (
         deliver_content, d.blocked_config, _silent_alert, d.incident_acked, d.failure_incident_id,
     ) = _compose_run_delivery(

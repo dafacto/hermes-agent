@@ -14,6 +14,17 @@ def fail_empty_response(d, final_response):
         d.error = EMPTY_RESPONSE_ERROR
 
 
+def fail_empty_response_if_threshold_enabled(d, final_response):
+    """For opted-in jobs (effective threshold > 1), classify a blank answer as a failure before
+    delivery composition so consecutive blank runs alert at N instead of staying silent forever;
+    N=1 keeps its historical post-delivery ordering verbatim."""
+    if d.success and not str(final_response or "").strip():
+        from cron.failure_alert_threshold import resolve_failure_alert_after
+
+        if resolve_failure_alert_after(d.job) > 1:
+            fail_empty_response(d, final_response)
+
+
 def finish_interrupted_run(job, execution_id, delivery_error):
     """Shutdown already advanced this run; update a failed notice without spending another fire."""
     from cron import scheduler
