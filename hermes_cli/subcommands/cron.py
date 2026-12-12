@@ -65,6 +65,11 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
             "--deliver). 'local' suppresses failure notices entirely; run "
             "state stays visible in `hermes cron list`. Omit = failures "
             "follow --deliver.")
+    cron_create.add_argument("--failure-alert-after", dest="failure_alert_after",
+        help="Withhold transient failure notices until this many consecutive "
+            "failed runs (int >= 1; 1 = alert on first failure). Non-transient "
+            "errors ([blocked_config], auth/credentials, etc.) still alert immediately. "
+            "Omit to inherit cron.failure_alert_after.")
     cron_create.add_argument("--repeat", type=int, help="Optional repeat count")
     _add_catch_up(cron_create)
     _add_wrap_response(cron_create)
@@ -141,6 +146,10 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
     cron_edit.add_argument("--failure-deliver", dest="failure_deliver",
         help="Override target for failure notices (same grammar as --deliver; "
             "'local' suppresses; '' clears the override)")
+    cron_edit.add_argument("--failure-alert-after", dest="failure_alert_after",
+        help="Withhold transient failure notices until N consecutive failed runs "
+            "(int >= 1; 1 = alert on first failure). Pass empty string to clear "
+            "and inherit cron.failure_alert_after.")
     cron_edit.add_argument("--repeat", type=int, help="New repeat count")
     _add_catch_up(cron_edit)
     _add_wrap_response(cron_edit, allow_inherit=True)

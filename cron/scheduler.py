@@ -404,6 +404,15 @@ def _mark_incident_alerted(incident_id: Optional[str]) -> None:
         logger.debug("Failed marking incident %s alerted: %s", incident_id, exc)
 
 
+def _mark_failure_alert_delivered(job_id: Optional[str], *, delivered: bool = True) -> None:
+    """Best-effort: record that a failure alert was actually delivered for the active streak."""
+    if not delivered:
+        return
+    from cron.failure_alert_threshold import mark_failure_alert_delivered
+
+    mark_failure_alert_delivered(job_id)
+
+
 class CronPromptInjectionBlocked(Exception):
     """Raised by _build_job_prompt when the assembled prompt (incl. runtime-loaded skill content,
     unseen by create-time scanning) trips the injection scanner; run_job turns it into a clean
@@ -1361,6 +1370,8 @@ def drain_delivery_queue(adapters, loop) -> int:
         if (not error and queued_for_failure
                 and not queued_job.get("_notification_all_targets_suppressed")):
             _mark_incident_alerted(queued_job.get("_failure_incident_id"))
+            if not queued_job.get("_recovery_notice"):
+                _mark_failure_alert_delivered(queued_job.get("id"))
         return error
 
     return drain(send)
@@ -2186,6 +2197,7 @@ def _prepare_job_prompt(
             runtime_data_prompt=monitor_context,
         )
     except CronPromptInjectionBlocked as block_exc:
+        job["_prompt_injection_blocked"] = True
         # Injection scanner tripped: refuse this tick and tell the operator WHY.
         logger.warning(
             "Job '%s' (ID: %s): blocked by prompt-injection scanner — %s", job_name, job_id, block_exc,
@@ -2828,21 +2840,34 @@ def _compose_run_delivery(
         )
         if incident_acked:
             deliver_content = ""
-        elif agent_declared:
-            # The agent already diagnosed the failure in prose; the summarizer's substring
-            # heuristics would re-diagnose it ("timed out" -> blame the model service, "401" ->
-            # "sign in again") and attach the wrong remediation. Deliver the evidence as-is.
-            from cron.scheduler_failure_copy import generic_failure_notice
-            deliver_content = generic_failure_notice(
-                job.get("name") or job["id"], job["id"], err.strip().rstrip("."),
-            ) + _failure_streak_nudge(job)
         else:
-            from cron.quota_hold import hold_notice
-            deliver_content = (
-                _summarize_cron_failure_for_delivery(job, error) + _failure_streak_nudge(job)
-                # The one alert on entering a provider-window hold says so (#89376).
-                + hold_notice(job, job.get("_quota_hold_seconds"))
+            from cron.failure_alert_threshold import (
+                resolve_failure_alert_after, should_withhold_failure_alert,
             )
+            if should_withhold_failure_alert(
+                job, error, blocked_config=blocked_config, agent_declared=agent_declared,
+            ):
+                logger.info(
+                    "Job '%s': withholding failure notice (%d/%d consecutive failures)",
+                    job["id"], int(job.get("failure_streak") or 0) + 1,
+                    resolve_failure_alert_after(job),
+                )
+                deliver_content = ""
+            elif agent_declared:
+                # The agent already diagnosed the failure in prose; the summarizer's substring
+                # heuristics would re-diagnose it ("timed out" -> blame the model service, "401" ->
+                # "sign in again") and attach the wrong remediation. Deliver the evidence as-is.
+                from cron.scheduler_failure_copy import generic_failure_notice
+                deliver_content = generic_failure_notice(
+                    job.get("name") or job["id"], job["id"], err.strip().rstrip("."),
+                ) + _failure_streak_nudge(job)
+            else:
+                from cron.quota_hold import hold_notice
+                deliver_content = (
+                    _summarize_cron_failure_for_delivery(job, error) + _failure_streak_nudge(job)
+                    # The one alert on entering a provider-window hold says so (#89376).
+                    + hold_notice(job, job.get("_quota_hold_seconds"))
+                )
     return deliver_content, blocked_config, blocked_config_silent, incident_acked, failure_incident_id
 
 
@@ -2987,6 +3012,13 @@ def _save_compose_deliver(
         d.should_deliver = False
         logger.warning("Job '%s': skipping delivery after fire claim ownership loss", job["id"])
 
+    if d.success:
+        from cron.failure_alert_threshold import maybe_deliver_recovery_notice
+
+        maybe_deliver_recovery_notice(
+            job, fence, final_response, adapters=adapters, loop=loop,
+        )
+
     if not d.should_deliver:
         return
     d.unresolved_origin = _origin_unresolved(job, for_failure=not d.success)
@@ -3040,6 +3072,16 @@ def _deliver_crash_failure(
     incident_acked, failure_incident_id = _upsert_incident_for_failure(job, err_text)
     if incident_acked:
         return None, "suppressed_acked"
+    from cron.failure_alert_threshold import (
+        resolve_failure_alert_after, should_withhold_failure_alert,
+    )
+    if should_withhold_failure_alert(job, err_text):
+        logger.info(
+            "Job '%s': withholding crash failure notice (%d/%d consecutive failures)",
+            job["id"], int(job.get("failure_streak") or 0) + 1,
+            resolve_failure_alert_after(job),
+        )
+        return None, "suppressed"
     delivery_error = None
     try:
         delivery_error = _deliver_result(
@@ -3337,6 +3379,7 @@ def _run_one_job_body(
                     # A crashed ladder re-run: its occurrence already counted toward repeat.
                     mark_kwargs["ladder_rung"] = True
                 mark_job_run(job["id"], False, _err_text, **mark_kwargs)
+                _mark_failure_alert_delivered(job["id"], delivered=delivery_outcome == "delivered")
         except Exception as record_err:
             # Never let bookkeeping mask the original interruption.
             logger.error("Failed to record interrupted run for job %s: %s", job["id"], record_err)

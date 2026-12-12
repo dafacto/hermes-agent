@@ -652,6 +652,98 @@ reminder cooldown) → `resolved` (the job ran OK afterwards; re-opens on a
 repeat) or `closed` (acknowledged; terminal for that signature). Stored error
 text is secret-redacted and truncated before it is written.
 
+### Withholding failure alerts until N consecutive failures
+
+Jobs that hit occasional network blips (connect timeouts, DNS `gaierror`,
+incomplete upstream responses) can opt into a consecutive-failure threshold
+with `failure_alert_after: N` (`N >= 1`). When `N > 1`, Hermes still records
+every failed run in `hermes cron runs`, increments `failure_streak`, stamps
+`last_failure`, and records the incident in `hermes cron incidents` (state
+`detected`), but **withholds failure notice delivery** until `failure_streak`
+reaches `N`.
+
+```bash
+hermes cron edit <job_id> --failure-alert-after 3   # alert on 3rd consecutive failure
+hermes cron edit <job_id> --failure-alert-after ""  # clear override (inherit global default)
+hermes cron list                                    # shows Alert: after 3 consecutive failures
+```
+
+You can also set a profile-wide default in `config.yaml` (defaults to `1`,
+which preserves immediate alerting on the first failure). An explicit per-job
+`failure_alert_after` always overrides the global default — including setting
+`failure_alert_after: 1` on a critical job to opt out of a higher global default.
+
+```yaml
+cron:
+  failure_alert_after: 1   # default (alert on first failure); per-job failure_alert_after overrides
+```
+
+**Recovery ("working again") notices:**
+
+- If a withheld streak heals before reaching `N`, nothing is sent.
+- If a failure notice was **actually delivered** for an opted-in job (`N > 1`)
+  and the job later succeeds, Hermes sends a one-line recovery notice
+  (`✅ Cron '<name>' is working again ...`) on the failure delivery lane
+  (`failure_deliver` if set, else `deliver`), even if the healthy run itself
+  returned `[SILENT]`.
+- If the failure alert delivery itself failed, or if the job did not opt in
+  (effective `failure_alert_after` is `1`), no recovery notice is sent —
+  default behaviour for non-opted-in jobs is unchanged.
+
+**Persistence across restarts:** `failure_streak` and `failure_alert_sent`
+persist in `jobs.json`, and incidents persist in `cron/executions.db`, so both
+the consecutive count and the recovery-notice gate survive a gateway restart
+and reset cleanly on the next successful run.
+
+**Non-transient failures alert immediately (regardless of `N`):**
+
+Defined in one place (`cron/failure_alert_threshold.py`), failure classes that
+require operator action and will not self-heal on retry bypass
+`failure_alert_after` and alert on run 1:
+
+- `[blocked_config]` — preflight config/credential/skill/delivery validation failure
+- `prompt_injection_blocked` — runtime prompt-injection scanner block
+- `auth` / `auth_permanent` (and non-HTTP credential errors such as `AuthError`, missing credentials, or re-authentication prompts) — invalid/expired/revoked credentials or HTTP 401/403 auth failure
+- `billing` — HTTP 402, exhausted credits, or spend cap exceeded (agent jobs)
+- `model_not_found` / `model_entitlement` — dead model slug or account lacks model access (agent jobs)
+- `region_blocked` / `provider_policy_blocked` / `data_policy_denied` — static provider/account/data policy blocks (agent jobs)
+- `reasoning_configuration` — unsupported `reasoning_effort` for model/workspace (agent jobs)
+- `ssl_cert_verification` — deterministic TLS/CA certificate verification failure (agent jobs)
+
+Transient and per-run failure classes remain gated by `failure_alert_after`:
+`timeout`, `server_error` (500/502), `overloaded` (503/529), `rate_limit` /
+`upstream_rate_limit` (429), `incomplete_response`, `upstream_blocked` (WAF/CDN
+challenges), per-run content/guardrail/size/format errors, script timeouts,
+inactivity stalls, and unclassified (`unknown`) errors such as `gaierror` or
+non-zero script exits.
+
+**How it interacts with other cron reliability controls:**
+
+- **Incident cooldown and reminders (`failure_repeat_alert_hours`):** Withheld
+  runs stay in state `detected` (`alerted_at` is unset). The Nth failure
+  delivers one alert and transitions the incident to `alerted`, starting the
+  `failure_repeat_alert_hours` cooldown. Further failures of the same signature
+  stay quiet until the cooldown expires.
+- **Incident acknowledge (`hermes cron incidents ack <id>`):** Acknowledging a
+  `detected` or `alerted` incident closes it and keeps that error signature
+  silent even once `failure_streak` reaches `N`.
+- **Repeated-failure review nudge (`failure_nudge_threshold`):** Both reuse
+  `failure_streak`. Withheld runs send no nudge; when the Nth run alerts and
+  `failure_streak >= failure_nudge_threshold`, the delivered alert carries the
+  review nudge.
+- **Automatic unreachable re-runs (`retry_unreachable`):** Both gates apply
+  independently. While an automatic re-run rung is pending, `retry_unreachable`
+  suppresses the interim failure notice even if `failure_streak` has reached
+  `N`; once the retry ladder is exhausted (or ineligible, as for script and
+  monitor jobs), `failure_alert_after` still withholds until `failure_streak`
+  reaches `N`.
+- **Operations script-job flap wrapper (`ops-flap-guard-2026-12-12.md`):** That
+  wrapper runs *inside* a single script invocation — retrying in-run and
+  exiting `0` while withholding transient errors. `failure_alert_after` is the
+  complementary scheduler-level layer across consecutive runs, covering agent
+  jobs, monitor jobs, and any script job that does not use an in-run retry
+  wrapper.
+
 ### Fleet health check: `hermes cron doctor`
 
 `hermes cron doctor` is a read-only health check over every active job. It prints grouped, per-job issues and exits `1` while any finding stands, including historical late or catch-up dispatches (`0` when no findings remain).

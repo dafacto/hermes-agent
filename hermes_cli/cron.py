@@ -228,6 +228,15 @@ def _last_run_display(job: dict[str, Any]) -> str:
     return display
 
 
+def _failure_alert_after_display(value: Any) -> str:
+    """Human-readable ``failure_alert_after`` row for ``cron list``."""
+    if value is None:
+        return ""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return "after 1 failure (immediate)" if value == 1 else f"after {value} consecutive failures"
+    return f"after {value} (invalid)"
+
+
 def _job_rows(job: dict[str, Any]) -> list[tuple[str, str]]:
     """``(label, value)`` detail rows for one job in ``cron list``."""
     # `repeat` / `deliver` may be present-but-null (dict-default only covers a missing key).
@@ -251,6 +260,7 @@ def _job_rows(job: dict[str, Any]) -> list[tuple[str, str]]:
          if job.get("no_agent") else ""),
         ("Timezone", job.get("timezone")),
         ("Grace", f"{job['grace_minutes']} min" if job.get("grace_minutes") is not None else ""),
+        ("Alert", _failure_alert_after_display(job.get("failure_alert_after"))),
         ("Workdir", job.get("workdir")),
         ("Python", job.get("interpreter")),
         ("Last run", f"{job.get('last_run_at', '?')}  {_last_run_display(job)}"
@@ -751,6 +761,12 @@ def _cron_doctor_issues_for_job(job: dict[str, Any]) -> list[str]:
         else:
             if (job.get("schedule") or {}).get("kind") != "cron":
                 issues.append("grace_minutes has no effect on a non-cron schedule")
+    if job.get("failure_alert_after") is not None:
+        from cron.failure_alert_threshold import normalize_failure_alert_after
+        try:
+            normalize_failure_alert_after(job.get("failure_alert_after"))
+        except ValueError as exc:
+            issues.append(f"failure_alert_after is unusable ({exc})")
     return issues
 
 
@@ -783,7 +799,8 @@ _JOB_ARG_FIELDS = (("name", "name"), ("deliver", "deliver"), ("failure_deliver",
                    ("continuity", "continuity"), ("reasoning_effort", "reasoning_effort"),
                    ("interpreter", "interpreter"), ("timezone", "timezone"),
                    ("grace_minutes", "grace_minutes"), ("catch_up", "catch_up"),
-                   ("wrap_response", "wrap_response"))
+                   ("wrap_response", "wrap_response"),
+                   ("failure_alert_after", "failure_alert_after"))
 
 
 def _job_api_kwargs(args) -> dict[str, Any]:
@@ -799,7 +816,8 @@ _JOB_DETAIL_LINES = (
     ("continuity", "  Continuity: on (each run sees the previous run's output)"),
     ("timezone", "  Timezone: {} (schedule runs on this zone's wall clock)"),
     ("workdir", "  Workdir: {}"),
-    ("interpreter", "  Python: {}"))
+    ("interpreter", "  Python: {}"),
+    ("failure_alert_after", "  Failure alert: after {} consecutive failure(s)"))
 
 
 def _print_job_details(job_data: dict[str, Any]) -> None:
