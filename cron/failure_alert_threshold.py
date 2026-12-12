@@ -248,13 +248,20 @@ def immediate_failure_class(
     # inspection so a script path naming "auth" cannot misclassify a timeout.
     if lower.startswith("script timed out") or _STALL_TIMEOUT_RE.search(lower):
         return None
-    from cron.scheduler_failure_copy import classify_cron_failure_reason
+    from cron.scheduler_failure_copy import (
+        _HTTP_STATUS_IN_TEXT,
+        classify_cron_failure_reason,
+    )
 
     has_cred_hint = any(p in lower for p in IMMEDIATE_ALERT_AUTH_PATTERNS)
     reason = classify_cron_failure_reason(text)
     if reason == "auth":
-        # Bare HTTP 403 / "unauthorized" (e.g. a transient CDN/WAF 403) stays gated
-        # unless the text also carries a concrete credential/login hint.
+        # Explicit HTTP 401 classified as auth (proxy/connect 401s are already routed
+        # to "timeout" by classify_api_error) alerts immediately; bare HTTP 403 /
+        # status-less "unauthorized" stay gated unless a concrete credential hint is present.
+        status_match = _HTTP_STATUS_IN_TEXT.search(text)
+        if status_match is not None and int(status_match.group(1)) == 401:
+            return "auth"
         return "auth" if has_cred_hint else None
     if job.get("no_agent"):
         if reason == "auth_permanent":

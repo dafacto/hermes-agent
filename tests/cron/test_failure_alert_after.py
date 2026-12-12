@@ -1203,6 +1203,59 @@ def test_gateway_owner_boundary_preserves_opaque_auth_and_scanner_blocks(
         assert replay_deliveries[0][1] is True
 
 
+# ── Review round 2: M2 default preflight unchanged & M3 explicit HTTP 401 ───
+
+
+def test_default_preflight_unchanged_for_retryable_auth_error(monkeypatch, tmp_path):
+    """M2: default (N=1) jobs keep exact base preflight blocking on a retryable portal
+    HTTP 503 AuthError; only opted-in (N>1) jobs defer it to threshold gating."""
+    from cron.scheduler_preflight import _preflight_check_provider_key
+    from hermes_cli.auth_constants import AuthError
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text("cron:\n  preflight: true\n")
+    portal_503 = AuthError(
+        "Nous Portal is temporarily unavailable (HTTP 503).",
+        provider="nous", code="temporarily_unavailable", retryable=True,
+    )
+    default_job = _make_job(id="pf-default", provider="nous")
+    opted_in_job = _make_job(id="pf-opted-in", provider="nous", failure_alert_after=3)
+
+    with patch("cron.scheduler._job_fallback_chain", return_value=[]), \
+         patch("hermes_cli.runtime_provider.resolve_runtime_provider", side_effect=portal_503):
+        default_verdict = _preflight_check_provider_key(default_job, {})
+        opted_in_verdict = _preflight_check_provider_key(opted_in_job, {})
+
+    assert default_verdict is not None and "provider credential missing" in default_verdict
+    assert opted_in_verdict is None
+
+
+def test_explicit_http_401_alerts_immediately_while_proxy_401_and_bare_403_stay_gated():
+    """M3: explicit HTTP 401 auth verdicts alert immediately; proxy/connect 401 exceptions
+    and ambiguous 403/status-less 'unauthorized' stay gated."""
+    from cron.failure_alert_threshold import immediate_failure_class, should_withhold_failure_alert
+
+    job = _make_job(failure_alert_after=3, failure_streak=0)
+    for immediate_msg in (
+        "HTTP 401 Unauthorized",
+        "Error code: 401 - Unauthorized",
+        "Provider returned status 401",
+    ):
+        assert immediate_failure_class(job, immediate_msg) == "auth", immediate_msg
+        assert should_withhold_failure_alert(job, immediate_msg) is False, immediate_msg
+
+    for transient_msg in (
+        "HTTP 401: Authentication Error, All connection attempts failed",
+        "HTTP 401: Connection refused",
+        "HTTP 401: Cannot connect to upstream",
+        "HTTP 403 Forbidden",
+        "RuntimeError: unauthorized",
+    ):
+        assert immediate_failure_class(job, transient_msg) is None, transient_msg
+        assert should_withhold_failure_alert(job, transient_msg) is True, transient_msg
+
+
+
 
 
 

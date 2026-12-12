@@ -113,11 +113,16 @@ def _preflight_check_provider_key(job: dict, cfg: dict) -> Optional[str]:
             kwargs["explicit_base_url"] = cron_send_base_url(job.get("provider"), job["base_url"])
         resolve_runtime_provider(**kwargs)
     except AuthError as exc:
-        from cron.failure_alert_threshold import is_transient_auth_error
+        from cron.failure_alert_threshold import (
+            is_transient_auth_error,
+            resolve_failure_alert_after,
+        )
 
-        if is_rate_limited_auth_error(exc) or is_transient_auth_error(exc):
-            # Quota/rate-limit or transient portal/refresh unavailability is not a missing
-            # credential: let the real path report it (and hold/withhold as configured).
+        if is_rate_limited_auth_error(exc) or (
+            resolve_failure_alert_after(job) > 1 and is_transient_auth_error(exc)
+        ):
+            # Quota/rate-limit, or transient portal/refresh unavailability on a job opted
+            # into failure_alert_after > 1: let the real path report/withhold it.
             return None
         return (
             f"provider credential missing: {exc} {_credential_store_scope_label()}. "
