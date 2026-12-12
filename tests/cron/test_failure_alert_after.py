@@ -628,7 +628,7 @@ def test_structured_auth_error_retryable_vs_credential_failure(monkeypatch, tmp_
     )
     real_exc = AuthError(
         "Grant rejected by token endpoint.",
-        provider="nous", code="invalid_grant", relogin_required=True, retryable=False,
+        provider="nous", code="invalid_grant", relogin_required=False, retryable=False,
     )
     deliveries = []
     job = _make_job(id="real-auth-err", name="real auth err", failure_alert_after=3)
@@ -1076,6 +1076,132 @@ def test_blank_answers_alert_at_threshold_on_scheduler_and_replay_while_default_
         stored = cron_jobs.get_job(default_job["id"])
         assert stored["last_status"] == "error"
         assert stored["failure_streak"] == 1
+
+
+# ── Review round 2: H2 gateway owner boundary preserves immediate-alert flags ──
+
+
+def test_gateway_owner_boundary_preserves_opaque_auth_and_scanner_blocks(
+    monkeypatch, tmp_path, cron_owner,
+):
+    """Both an opaque non-retryable AuthError (zero hint words in error text) and a
+    CronPromptInjectionBlocked verdict must cross gateway/session_cron.execute() and
+    alert immediately on run 1 under N=3."""
+    from cron.failure_alert_threshold import IMMEDIATE_ALERT_AUTH_PATTERNS
+    from hermes_cli.auth_constants import AuthError
+
+    _point_stores(monkeypatch, tmp_path)
+    (tmp_path / "config.yaml").write_text(
+        "platforms:\n  slack:\n    enabled: true\n    token: xoxb-test\n"
+        "cron:\n  preflight: false\n"
+    )
+    mcp_target = (
+        "tools.mcp.discovery.discover_mcp_tools"
+        if importlib.util.find_spec("tools.mcp.discovery") is not None
+        else "tools.mcp.manager.discover_mcp_tools"
+    )
+
+    # 1. Opaque credential AuthError with NO hint words in formatted error text.
+    opaque_exc = AuthError(
+        "Subject principal rejected by upstream policy engine.",
+        provider="nous", code="invalid_grant", relogin_required=False, retryable=False,
+    )
+    auth_deliveries: list[tuple[str, bool]] = []
+    auth_job = _make_job(id="owner-opaque-auth", name="owner opaque auth", failure_alert_after=3)
+    with cron_jobs.use_cron_store(tmp_path):
+        cron_jobs.save_jobs([auth_job])
+
+        def fake_deliver_auth(jb, content, adapters=None, loop=None, *, for_failure=False):
+            auth_deliveries.append((content, bool(for_failure)))
+
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
+             patch("hermes_cli.env_loader.load_hermes_dotenv"), \
+             patch("hermes_cli.env_loader.reset_secret_source_cache"), \
+             patch(mcp_target, return_value=[]), \
+             patch("hermes_cli.runtime_provider.resolve_runtime_provider", side_effect=opaque_exc), \
+             patch("cron.scheduler._deliver_result", side_effect=fake_deliver_auth):
+            sched.run_one_job(dict(cron_jobs.get_job(auth_job["id"])))
+            sched.drain_delivery_queue(adapters={}, loop=None)
+
+        stored_auth = cron_jobs.get_job(auth_job["id"])
+        err_lower = (stored_auth.get("last_error") or "").lower()
+        assert not any(p in err_lower for p in IMMEDIATE_ALERT_AUTH_PATTERNS), err_lower
+        assert len(auth_deliveries) == 1, "opaque AuthError must survive owner boundary and alert"
+        assert auth_deliveries[0][1] is True
+
+    # 2. Prompt-injection scanner block crossing gateway/session_cron.execute().
+    scan_deliveries: list[tuple[str, bool]] = []
+    scan_job = _make_job(id="owner-scanner-block", name="owner scanner block", failure_alert_after=3)
+    with cron_jobs.use_cron_store(tmp_path):
+        cron_jobs.save_jobs([scan_job])
+
+        def fake_deliver_scan(jb, content, adapters=None, loop=None, *, for_failure=False):
+            scan_deliveries.append((content, bool(for_failure)))
+
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
+             patch("hermes_cli.env_loader.load_hermes_dotenv"), \
+             patch("hermes_cli.env_loader.reset_secret_source_cache"), \
+             patch("cron.scheduler._build_job_prompt",
+                   side_effect=sched.CronPromptInjectionBlocked("suspicious directive")), \
+             patch("cron.scheduler._deliver_result", side_effect=fake_deliver_scan):
+            sched.run_one_job(dict(cron_jobs.get_job(scan_job["id"])))
+            sched.drain_delivery_queue(adapters={}, loop=None)
+
+        assert len(scan_deliveries) == 1, "scanner block must survive owner boundary and alert"
+        assert scan_deliveries[0][1] is True
+
+    # 3. Receipt replay (reconcile_pending) preserves job_flags on an opaque error.
+    import json
+    from cron.executions import create_execution
+    from cron.scheduler_authority import journal_path, reconcile_pending
+
+    replay_deliveries: list[tuple[str, bool]] = []
+    replay_job = _make_job(id="owner-receipt-flag", name="owner receipt flag", failure_alert_after=3)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    with cron_jobs.use_cron_store(tmp_path):
+        cron_jobs.save_jobs([replay_job])
+        exec_id = create_execution(replay_job["id"], source="direct")["id"]
+        jpath = journal_path(replay_job["id"], exec_id)
+        jpath.parent.mkdir(parents=True, exist_ok=True)
+        jpath.write_text(json.dumps({
+            "params": {"job_id": replay_job["id"], "request_id": exec_id, "extra_prompt": None},
+            "receipt": {"session_id": "s2", "admission_id": "a2"},
+        }))
+        fake_state = {
+            "status": "terminal",
+            "result": [False, "# failed\n", "", "RuntimeError: opaque upstream rejection"],
+            "job": dict(replay_job),
+            "job_flags": {"_auth_error_immediate": True},
+        }
+
+        class _FakeClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def rpc(self, method, **kwargs):
+                assert method == "cron.recover"
+                return fake_state
+
+        def fake_deliver_replay(jb, content, adapters=None, loop=None, *, for_failure=False):
+            replay_deliveries.append((content, bool(for_failure)))
+
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
+             patch("cron.executions.execution_owner_live", return_value=False), \
+             patch("gateway.session_cron.owner_for_home", return_value=None), \
+             patch("hermes_cli.gateway_client.connect_gateway", return_value=_FakeClient()), \
+             patch("cron.scheduler._deliver_result", side_effect=fake_deliver_replay):
+            reconcile_pending(allow_connect=True)
+            sched.drain_delivery_queue(adapters={}, loop=None)
+
+        assert len(replay_deliveries) == 1
+        assert replay_deliveries[0][1] is True
+
 
 
 
