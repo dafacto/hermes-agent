@@ -704,7 +704,7 @@ require operator action and will not self-heal on retry bypass
 
 - `[blocked_config]` — preflight config/credential/skill/delivery validation failure
 - `prompt_injection_blocked` — runtime prompt-injection scanner block
-- `auth` / `auth_permanent` (and non-HTTP credential errors such as `AuthError`, missing credentials, or re-authentication prompts) — invalid/expired/revoked credentials or HTTP 401/403 auth failure
+- `auth` / `auth_permanent` — non-retryable `AuthError` exceptions or auth errors carrying a concrete credential/login hint (e.g. invalid/expired/revoked key or token, missing credentials, re-authenticate prompts). Transient `AuthError`s (retryable upstream 5xx, edge-firewall `upstream_blocked`, network/DNS OAuth refresh failures) and bare HTTP 403 / `unauthorized` responses without a credential hint stay gated.
 - `billing` — HTTP 402, exhausted credits, or spend cap exceeded (agent jobs)
 - `model_not_found` / `model_entitlement` — dead model slug or account lacks model access (agent jobs)
 - `region_blocked` / `provider_policy_blocked` / `data_policy_denied` — static provider/account/data policy blocks (agent jobs)
@@ -741,12 +741,12 @@ non-zero script exits.
   has already reached `N`; once the retry ladder is exhausted (or ineligible, as
   for script and monitor jobs), `failure_alert_after` still withholds until `N`
   consecutive scheduled runs have failed.
-- **Operations script-job flap wrapper (`ops-flap-guard-2026-12-12.md`):** That
-  wrapper runs *inside* a single script invocation — retrying in-run and
-  exiting `0` while withholding transient errors. `failure_alert_after` is the
-  complementary scheduler-level layer across consecutive runs, covering agent
-  jobs, monitor jobs, and any script job that does not use an in-run retry
-  wrapper.
+- **In-run script retry wrappers:** An in-run retry wrapper for script jobs
+  operates *inside* a single script invocation — retrying transient errors
+  in-run and exiting `0` while withholding them. `failure_alert_after` is the
+  complementary scheduler-level layer across consecutive scheduled runs,
+  covering agent jobs, monitor jobs, and any script job that does not use an
+  in-run retry wrapper.
 
 ### Fleet health check: `hermes cron doctor`
 

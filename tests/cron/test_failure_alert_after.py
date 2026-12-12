@@ -959,5 +959,31 @@ def test_stale_failure_alert_sent_cleared_when_new_streak_starts(monkeypatch, tm
         assert deliveries == [], "stale failure_alert_sent must not trigger a recovery notice"
 
 
+def test_cron_list_shows_inherited_global_threshold(tmp_path, monkeypatch, capsys):
+    """``hermes cron list`` renders the effective threshold when inherited from global
+    ``cron.failure_alert_after`` > 1 (LOW 6)."""
+    monkeypatch.setattr("cron.jobs.CRON_DIR", tmp_path / "cron")
+    monkeypatch.setattr("cron.jobs.JOBS_FILE", tmp_path / "cron" / "jobs.json")
+    monkeypatch.setattr("cron.jobs.OUTPUT_DIR", tmp_path / "cron" / "output")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text("cron:\n  failure_alert_after: 3\n")
+
+    cron_jobs.create_job(prompt="Inherit check", schedule="every 10m", name="inherited job")
+    cron_jobs.create_job(
+        prompt="Critical check", schedule="every 10m", name="critical job",
+        failure_alert_after=1,
+    )
+    parser = argparse.ArgumentParser(prog="hermes")
+    subparsers = parser.add_subparsers(dest="command")
+    build_cron_parser(subparsers, cmd_cron=cron_command)
+
+    list_args = parser.parse_args(["cron", "list"])
+    assert cron_command(list_args) == 0
+    out = capsys.readouterr().out
+    assert "after 3 consecutive failures (global)" in out
+    assert "after 1 failure (immediate)" in out
+
+
+
 
 

@@ -1811,14 +1811,15 @@ DEFAULT_CONFIG = {
         # (long TTS audio, big exports) need more than 30s. Env: HERMES_CRON_MEDIA_SEND_TIMEOUT.
         # Keep in sync with cron.scheduler._DEFAULT_MEDIA_SEND_TIMEOUT.
         "media_send_timeout_seconds": 300,
-        # Managed systemd gateway with no user session (containers, no linger): false runs cron jobs
-        # as a direct external subprocess (warns once); true fails closed. Kanban always requires a scope.
+        # Managed systemd gateway without a user session (containers, no linger): false runs cron jobs
+        # as a direct subprocess (warns once); true fails closed with the enable-linger remedy. Kanban requires a scope.
         "require_restart_safe_scope": False,
-        # Same-error dedup: alert once, then wait this many hours before a reminder (0 = every run;
-        # `hermes cron incidents ack` silences a signature; sync with cron.scheduler.DEFAULT_FAILURE_REPEAT_ALERT_HOURS).
+        # Same-error dedup: alert once, wait this many hours before a reminder (`hermes cron incidents`);
+        # a green run or a different error alerts again immediately; `ack` silences; 0 = every run
+        # (sync with cron.scheduler.DEFAULT_FAILURE_REPEAT_ALERT_HOURS).
         "failure_repeat_alert_hours": 6,
-        # Consecutive failures before alerting (int >= 1; 1 = immediate; per-job overrides; non-transient
-        # errors alert immediately; sync with cron.failure_alert_threshold.DEFAULT_FAILURE_ALERT_AFTER).
+        # Consecutive scheduled failures before alerting (int >= 1; 1 = immediate; per-job overrides;
+        # non-transient errors alert immediately; sync cron.failure_alert_threshold.DEFAULT_FAILURE_ALERT_AFTER).
         "failure_alert_after": 1,
     },
     # Kanban multi-agent coordination. The dispatcher ticks every N seconds, reclaims stale claims,

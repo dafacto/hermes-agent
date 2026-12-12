@@ -196,13 +196,16 @@ def cron_list(show_all: bool = False):
         return
 
     _print_banner(f"Scheduled Jobs (profile: {get_active_profile_name()})")
+    from cron.failure_alert_threshold import global_failure_alert_after
+
+    global_alert_after = global_failure_alert_after()
 
     for job in jobs:
         # effective_job_state honours the scheduler flag — never [paused] when enabled=true.
         badge = _STATE_BADGES.get(effective_job_state(job)) or (
             ("[active]", Colors.GREEN) if job.get("enabled", True) else ("[disabled]", Colors.RED))
         print(f"  {color(job.get('id', '?'), Colors.YELLOW)} {color(*badge)}")
-        for label, value in _job_rows(job):
+        for label, value in _job_rows(job, global_alert_after=global_alert_after):
             print(f"    {label + ':':<11}{value}")
         for line in _job_warnings(job):
             print(f"    {line}")
@@ -228,16 +231,16 @@ def _last_run_display(job: dict[str, Any]) -> str:
     return display
 
 
-def _failure_alert_after_display(value: Any) -> str:
+def _failure_alert_after_display(value: Any, *, global_default: int = 1) -> str:
     """Human-readable ``failure_alert_after`` row for ``cron list``."""
     if value is None:
-        return ""
+        return f"after {global_default} consecutive failures (global)" if global_default > 1 else ""
     if isinstance(value, int) and not isinstance(value, bool):
         return "after 1 failure (immediate)" if value == 1 else f"after {value} consecutive failures"
     return f"after {value} (invalid)"
 
 
-def _job_rows(job: dict[str, Any]) -> list[tuple[str, str]]:
+def _job_rows(job: dict[str, Any], *, global_alert_after: int = 1) -> list[tuple[str, str]]:
     """``(label, value)`` detail rows for one job in ``cron list``."""
     # `repeat` / `deliver` may be present-but-null (dict-default only covers a missing key).
     repeat_info = job.get("repeat") or {}
@@ -260,7 +263,9 @@ def _job_rows(job: dict[str, Any]) -> list[tuple[str, str]]:
          if job.get("no_agent") else ""),
         ("Timezone", job.get("timezone")),
         ("Grace", f"{job['grace_minutes']} min" if job.get("grace_minutes") is not None else ""),
-        ("Alert", _failure_alert_after_display(job.get("failure_alert_after"))),
+        ("Alert", _failure_alert_after_display(
+            job.get("failure_alert_after"), global_default=global_alert_after,
+        )),
         ("Workdir", job.get("workdir")),
         ("Python", job.get("interpreter")),
         ("Last run", f"{job.get('last_run_at', '?')}  {_last_run_display(job)}"
