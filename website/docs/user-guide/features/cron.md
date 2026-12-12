@@ -690,11 +690,13 @@ cron:
   (effective `failure_alert_after` is `1`), no recovery notice is sent —
   default behaviour for non-opted-in jobs is unchanged.
 
-**Persistence across restarts:** `failure_streak`, `failure_alert_streak`
-(scheduled failures for opted-in jobs), and `failure_alert_sent` persist in
-`jobs.json`, and incidents persist in `cron/executions.db`, so both the
-consecutive count and the recovery-notice gate survive a gateway restart and
-reset cleanly on the next successful run.
+**Persistence across restarts:** `failure_streak` and per-streak alert state
+(`failure_alert_state`, written only for opted-in jobs) persist in
+`jobs.json`, and incidents persist in `cron/executions.db`, so the consecutive
+count, pending/delivered alert status, and pending recovery notices survive a
+gateway restart and reset cleanly once healed. Each failing streak sends at
+most one transient alert (retrying only if alert delivery fails; non-transient
+error classes still alert immediately).
 
 **Non-transient failures alert immediately (regardless of `N`):**
 
@@ -704,7 +706,7 @@ require operator action and will not self-heal on retry bypass
 
 - `[blocked_config]` — preflight config/credential/skill/delivery validation failure
 - `prompt_injection_blocked` — runtime prompt-injection scanner block
-- `auth` / `auth_permanent` — non-retryable `AuthError` exceptions or auth errors carrying a concrete credential/login hint (e.g. invalid/expired/revoked key or token, missing credentials, re-authenticate prompts). Transient `AuthError`s (retryable upstream 5xx, edge-firewall `upstream_blocked`, network/DNS OAuth refresh failures) and bare HTTP 403 / `unauthorized` responses without a credential hint stay gated.
+- `auth` / `auth_permanent` — non-retryable `AuthError` exceptions, explicit HTTP 401 auth rejections (excluding relayed proxy/connect failures), or auth errors carrying a concrete credential/login hint (e.g. invalid/expired/revoked key or token, missing credentials, re-authenticate prompts). Transient `AuthError`s (retryable upstream 5xx, edge-firewall `upstream_blocked`, network/DNS OAuth refresh failures) and bare HTTP 403 / status-less `unauthorized` responses without a credential hint stay gated.
 - `billing` — HTTP 402, exhausted credits, or spend cap exceeded (agent jobs)
 - `model_not_found` / `model_entitlement` — dead model slug or account lacks model access (agent jobs)
 - `region_blocked` / `provider_policy_blocked` / `data_policy_denied` — static provider/account/data policy blocks (agent jobs)

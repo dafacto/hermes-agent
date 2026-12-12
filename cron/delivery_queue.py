@@ -112,6 +112,7 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
              job_json TEXT NOT NULL,
              content TEXT NOT NULL,
              for_failure INTEGER NOT NULL DEFAULT 0,
+             alert_streak_id TEXT,
              status TEXT NOT NULL CHECK(status IN
                ('pending','delivering','delivered','failed','unknown','suppressed')),
              owner_process_id TEXT,
@@ -133,6 +134,10 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     add_column_if_missing(
         conn, "deliveries", "for_failure",
         "for_failure INTEGER NOT NULL DEFAULT 0",
+    )
+    add_column_if_missing(
+        conn, "deliveries", "alert_streak_id",
+        "alert_streak_id TEXT",
     )
 
 
@@ -168,6 +173,7 @@ def enqueue(
     content: str,
     *,
     for_failure: bool = False,
+    alert_streak_id: Optional[str] = None,
 ) -> dict:
     """Persist one idempotent delivery request before the worker waits."""
     with _transaction() as conn:
@@ -187,13 +193,14 @@ def enqueue(
             }
         conn.execute(
             """INSERT OR IGNORE INTO deliveries
-               (execution_id, job_json, content, for_failure, status, created_at)
-               VALUES (?, ?, ?, ?, 'pending', ?)""",
+               (execution_id, job_json, content, for_failure, alert_streak_id, status, created_at)
+               VALUES (?, ?, ?, ?, ?, 'pending', ?)""",
             (
                 str(execution_id),
                 json.dumps(job, ensure_ascii=False, sort_keys=True),
                 str(content),
                 int(bool(for_failure)),
+                str(alert_streak_id) if alert_streak_id else None,
                 _hermes_now().isoformat(),
             ),
         )

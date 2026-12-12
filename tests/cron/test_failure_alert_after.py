@@ -132,7 +132,7 @@ def test_blip_then_success_is_silent_with_incident_recorded(monkeypatch, tmp_pat
         assert stored["failure_streak"] == 1
         assert stored["last_status"] == "error"
         assert stored.get("last_failure") is not None
-        assert not stored.get("failure_alert_sent")
+        assert (stored.get("failure_alert_state") or {}).get("alert_status") != "delivered"
         rows = inc.list_incidents()
         assert len(rows) == 1
         assert rows[0]["state"] == "detected"
@@ -170,7 +170,7 @@ def test_n_consecutive_failures_deliver_exactly_one_alert_at_nth(monkeypatch, tm
         assert deliveries[0][1] is True
         stored = cron_jobs.get_job(job["id"])
         assert stored["failure_streak"] == 3
-        assert stored.get("failure_alert_sent") is True
+        assert (stored.get("failure_alert_state") or {}).get("alert_status") == "delivered"
         rows = inc.list_incidents()
         assert len(rows) == 1 and rows[0]["state"] == "alerted"
 
@@ -225,7 +225,7 @@ def test_non_transient_error_on_run_1_alerts_immediately(
         cron_jobs.save_jobs([job])
         _run_agent_tick(job["id"], tmp_path, deliveries, error=error_text)
         assert len(deliveries) == 1, f"non-transient error must alert on run 1: {error_text}"
-        assert cron_jobs.get_job(job["id"]).get("failure_alert_sent") is True
+        assert (cron_jobs.get_job(job["id"]).get("failure_alert_state") or {}).get("alert_status") == "delivered"
 
 
 def test_blocked_config_on_run_1_alerts_immediately(monkeypatch, tmp_path, cron_owner):
@@ -251,7 +251,7 @@ def test_blocked_config_on_run_1_alerts_immediately(monkeypatch, tmp_path, cron_
 
         assert len(deliveries) == 1
         assert "did not run" in deliveries[0][0]
-        assert cron_jobs.get_job(job["id"]).get("failure_alert_sent") is True
+        assert (cron_jobs.get_job(job["id"]).get("failure_alert_state") or {}).get("alert_status") == "delivered"
 
 
 def test_script_timeout_with_auth_in_filename_is_still_withheld(monkeypatch, tmp_path):
@@ -280,7 +280,7 @@ def test_recovery_notice_only_after_delivered_alert(monkeypatch, tmp_path, cron_
         assert len(deliveries) == 0
         _run_agent_tick(job["id"], tmp_path, deliveries, error="ConnectTimeout: blip 2")
         assert len(deliveries) == 1
-        assert cron_jobs.get_job(job["id"]).get("failure_alert_sent") is True
+        assert (cron_jobs.get_job(job["id"]).get("failure_alert_state") or {}).get("alert_status") == "delivered"
 
         # Recover on run 3 with [SILENT] -> sends exactly one recovery notice on failure lane.
         _run_agent_tick(job["id"], tmp_path, deliveries, final_response="[SILENT]")
@@ -289,7 +289,7 @@ def test_recovery_notice_only_after_delivered_alert(monkeypatch, tmp_path, cron_
         assert for_failure is True
         assert "working again" in recovery_text.lower()
         assert cron_jobs.get_job(job["id"])["failure_streak"] == 0
-        assert not cron_jobs.get_job(job["id"]).get("failure_alert_sent")
+        assert (cron_jobs.get_job(job["id"]).get("failure_alert_state") or {}).get("alert_status") != "delivered"
 
         # Subsequent silent green run -> nothing delivered.
         _run_agent_tick(job["id"], tmp_path, deliveries, final_response="[SILENT]")
@@ -301,7 +301,7 @@ def test_recovery_notice_only_after_delivered_alert(monkeypatch, tmp_path, cron_
             job["id"], tmp_path, deliveries,
             error="ConnectTimeout: blip 4", delivery_fails=True,
         )
-        assert not cron_jobs.get_job(job["id"]).get("failure_alert_sent")
+        assert (cron_jobs.get_job(job["id"]).get("failure_alert_state") or {}).get("alert_status") != "delivered"
         _run_agent_tick(job["id"], tmp_path, deliveries, final_response="[SILENT]")
         assert len(deliveries) == 2, "must not send recovery notice when alert delivery failed"
 
@@ -349,7 +349,7 @@ def test_streak_and_alert_flag_persist_and_reset_across_restart(monkeypatch, tmp
         _run_agent_tick(job["id"], tmp_path, deliveries, error="ConnectTimeout: blip")
         reloaded = cron_jobs.load_jobs()[0]
         assert reloaded["failure_streak"] == 1
-        assert not reloaded.get("failure_alert_sent")
+        assert (reloaded.get("failure_alert_state") or {}).get("alert_status") != "delivered"
 
         _run_agent_tick(job["id"], tmp_path, deliveries, error="ConnectTimeout: blip")
         reloaded = cron_jobs.load_jobs()[0]
@@ -372,14 +372,14 @@ def test_streak_and_alert_flag_persist_and_reset_across_restart(monkeypatch, tmp
         assert len(deliveries) == 1
         reloaded = cron_jobs.load_jobs()[0]
         assert reloaded["failure_streak"] == 3
-        assert reloaded.get("failure_alert_sent") is True
+        assert (reloaded.get("failure_alert_state") or {}).get("alert_status") == "delivered"
 
         _run_agent_tick(job["id"], tmp_path, deliveries, final_response="[SILENT]")
         assert len(deliveries) == 2
         assert "working again" in deliveries[1][0].lower()
         reloaded = cron_jobs.load_jobs()[0]
         assert reloaded["failure_streak"] == 0
-        assert "failure_alert_sent" not in reloaded
+        assert "failure_alert_state" not in reloaded
 
 
 # ── CLI: cron edit & cron list ─────────────────────────────────────────────
@@ -468,7 +468,7 @@ def test_no_agent_direct_delivery_threshold_and_recovery(monkeypatch, tmp_path, 
         assert deliveries[1][1] is True and "working again" in deliveries[1][0].lower()
         final_job = cron_jobs.get_job(job["id"])
         assert final_job["failure_streak"] == 0
-        assert "failure_alert_sent" not in final_job
+        assert "failure_alert_state" not in final_job
         assert inc.list_incidents()[0]["state"] == "resolved"
 
 
@@ -521,7 +521,7 @@ def test_crash_failure_path_honours_threshold_and_arms_recovery(monkeypatch, tmp
                 sched.run_one_job(dict(stored))
 
         assert len(deliveries) == 1, "crash 1 withheld, crash 2 alerted"
-        assert cron_jobs.get_job(job["id"]).get("failure_alert_sent") is True
+        assert (cron_jobs.get_job(job["id"]).get("failure_alert_state") or {}).get("alert_status") == "delivered"
 
 
 def test_normalization_and_doctor_validation():
@@ -734,17 +734,17 @@ def test_retry_unreachable_reruns_do_not_count_toward_threshold(monkeypatch, tmp
         # Ladder exhausted and cleared; only 1 scheduled run failed so far.
         stored = cron_jobs.get_job(job["id"])
         assert STATE_KEY not in stored
-        assert stored.get("failure_alert_streak") == 1
+        assert (stored.get("failure_alert_state") or {}).get("scheduled_failures") == 1
 
         # Episode 2 (scheduled run 2): still withheld (2/3).
         _run_once(stored, exc=RuntimeError("ConnectTimeout: blip 2"), is_ladder_rung=False)
         assert deliveries == []
-        assert cron_jobs.get_job(job["id"]).get("failure_alert_streak") == 2
+        assert (cron_jobs.get_job(job["id"]).get("failure_alert_state") or {}).get("scheduled_failures") == 2
 
         # Episode 3 (scheduled run 3): reaches N=3 -> alerts once.
         _run_once(cron_jobs.get_job(job["id"]), exc=RuntimeError("ConnectTimeout: blip 3"), is_ladder_rung=False)
         assert len(deliveries) == 1
-        assert cron_jobs.get_job(job["id"]).get("failure_alert_streak") == 3
+        assert (cron_jobs.get_job(job["id"]).get("failure_alert_state") or {}).get("scheduled_failures") == 3
 
 
 # ── Review round 1: persistence, atomicity, handoff, drain race, recovery err, stale flag ──
@@ -770,13 +770,32 @@ def test_default_job_persists_no_threshold_keys_or_extra_save(monkeypatch, tmp_p
         _run_agent_tick(job["id"], tmp_path, deliveries, error="ConnectTimeout: blip")
 
         assert len(deliveries) == 1
+        assert len(save_calls) == 1, f"failing default agent job must do 1 save (base), got {len(save_calls)}"
         stored = cron_jobs.get_job(job["id"])
-        assert "failure_alert_sent" not in stored
-        assert "failure_alert_streak" not in stored
+        for forbidden in ("failure_alert_state", "failure_alert_sent", "failure_alert_streak"):
+            assert forbidden not in stored
         for snapshot in save_calls:
             for rec in snapshot:
-                assert "failure_alert_sent" not in rec
-                assert "failure_alert_streak" not in rec
+                for forbidden in ("failure_alert_state", "failure_alert_sent", "failure_alert_streak"):
+                    assert forbidden not in rec
+
+        # Same exact base save count (1) for a failing default no_agent script job.
+        script_job = _make_job(id="default-script-clean", name="default script", no_agent=True, script="x.sh")
+        cron_jobs.save_jobs([script_job])
+        save_calls.clear()
+        script_deliveries: list[tuple[str, bool]] = []
+
+        def fake_script_deliver(jb, content, adapters=None, loop=None, *, for_failure=False):
+            script_deliveries.append((content, bool(for_failure)))
+
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
+             patch("cron.scheduler.run_job", return_value=(False, "out", "", "Script exited with code 1")), \
+             patch("cron.scheduler._deliver_result", side_effect=fake_script_deliver):
+            sched.run_one_job(dict(script_job))
+        assert len(script_deliveries) == 1
+        assert len(save_calls) == 1, f"failing default script job must do 1 save (base), got {len(save_calls)}"
+        assert "failure_alert_state" not in cron_jobs.get_job(script_job["id"])
 
 
 def test_failed_external_worker_handoff_marks_alert_delivered(monkeypatch, tmp_path, cron_owner):
@@ -786,7 +805,8 @@ def test_failed_external_worker_handoff_marks_alert_delivered(monkeypatch, tmp_p
     deliveries: list[tuple[str, bool]] = []
     job = _make_job(
         id="handoff-fail", name="handoff probe",
-        failure_alert_after=2, failure_streak=1, failure_alert_streak=1,
+        failure_alert_after=2, failure_streak=1,
+        failure_alert_state={"streak_id": "s-handoff", "scheduled_failures": 1, "alert_status": "none"},
     )
 
     def fake_deliver_result(jb, content, adapters=None, loop=None, *, for_failure=False):
@@ -803,7 +823,7 @@ def test_failed_external_worker_handoff_marks_alert_delivered(monkeypatch, tmp_p
         assert len(deliveries) == 1
         stored = cron_jobs.get_job(job["id"])
         assert stored["failure_streak"] == 2
-        assert stored.get("failure_alert_sent") is True
+        assert (stored.get("failure_alert_state") or {}).get("alert_status") == "delivered"
 
 
 def test_atomic_failure_alert_sent_in_single_mark_job_run_write(monkeypatch, tmp_path, cron_owner):
@@ -813,7 +833,8 @@ def test_atomic_failure_alert_sent_in_single_mark_job_run_write(monkeypatch, tmp
     deliveries: list[tuple[str, bool]] = []
     job = _make_job(
         id="atomic-script", name="atomic script", no_agent=True, script="probe.sh",
-        failure_alert_after=2, failure_streak=1, failure_alert_streak=1,
+        failure_alert_after=2, failure_streak=1,
+        failure_alert_state={"streak_id": "s-atomic", "scheduled_failures": 1, "alert_status": "none"},
     )
 
     def fake_deliver_result(jb, content, adapters=None, loop=None, *, for_failure=False):
@@ -838,7 +859,7 @@ def test_atomic_failure_alert_sent_in_single_mark_job_run_write(monkeypatch, tmp
         assert len(deliveries) == 1
         assert len(save_snapshots) == 1, f"expected 1 atomic save, got {len(save_snapshots)}"
         assert save_snapshots[0]["failure_streak"] == 2
-        assert save_snapshots[0].get("failure_alert_sent") is True
+        assert (save_snapshots[0].get("failure_alert_state") or {}).get("alert_status") == "delivered"
 
 
 def test_drain_before_mark_and_mid_flight_drain_race_both_set_failure_alert_sent(
@@ -860,7 +881,7 @@ def test_drain_before_mark_and_mid_flight_drain_race_both_set_failure_alert_sent
         cron_jobs.save_jobs([job_a])
         exec_a = create_execution(job_a["id"], source="direct")["id"]
         job_a["execution_id"] = exec_a
-        delivery_queue.enqueue(exec_a, dict(job_a), "alert A", for_failure=True)
+        delivery_queue.enqueue(exec_a, dict(job_a), "alert A", for_failure=True, alert_streak_id=exec_a)
         job_a["last_delivery_queued"] = {"canonical": {"status": "pending", "execution_id": exec_a}}
 
         with patch("cron.scheduler._deliver_result", return_value=None):
@@ -873,7 +894,7 @@ def test_drain_before_mark_and_mid_flight_drain_race_both_set_failure_alert_sent
         finish_completed_run(d_a, None, exec_a)
         stored_a = cron_jobs.get_job(job_a["id"])
         assert stored_a["failure_streak"] == 1
-        assert stored_a.get("failure_alert_sent") is True
+        assert (stored_a.get("failure_alert_state") or {}).get("alert_status") == "delivered"
 
     # Race B: send() finishes (seeing failure_streak=0), then finish_completed_run lands
     # BEFORE _finish() marks the queue row terminal (seeing "queued"), then _finish() +
@@ -885,7 +906,7 @@ def test_drain_before_mark_and_mid_flight_drain_race_both_set_failure_alert_sent
         cron_jobs.save_jobs([job_b])
         exec_b = create_execution(job_b["id"], source="direct")["id"]
         job_b["execution_id"] = exec_b
-        delivery_queue.enqueue(exec_b, dict(job_b), "alert B", for_failure=True)
+        delivery_queue.enqueue(exec_b, dict(job_b), "alert B", for_failure=True, alert_streak_id=exec_b)
         job_b["last_delivery_queued"] = {"canonical": {"status": "pending", "execution_id": exec_b}}
 
         d_b = sched._RunDelivery(
@@ -905,7 +926,7 @@ def test_drain_before_mark_and_mid_flight_drain_race_both_set_failure_alert_sent
             assert sched.drain_delivery_queue(adapters={}, loop=None) == 1
         stored_b = cron_jobs.get_job(job_b["id"])
         assert stored_b["failure_streak"] == 1
-        assert stored_b.get("failure_alert_sent") is True
+        assert (stored_b.get("failure_alert_state") or {}).get("alert_status") == "delivered"
 
 
 def test_recovery_enqueue_error_does_not_break_primary_delivery(monkeypatch, tmp_path, cron_owner):
@@ -916,14 +937,15 @@ def test_recovery_enqueue_error_does_not_break_primary_delivery(monkeypatch, tmp
     job = _make_job(
         id="rec-enq-err", name="recovery err job",
         deliver="slack:reports", failure_alert_after=2,
-        failure_streak=2, failure_alert_streak=2, failure_alert_sent=True,
+        failure_streak=2,
+        failure_alert_state={"streak_id": "s-rec-err", "scheduled_failures": 2, "alert_status": "delivered"},
     )
     orig_enqueue = delivery_queue.enqueue
 
-    def flaky_enqueue(execution_id, jb, content, *, for_failure=False):
+    def flaky_enqueue(execution_id, jb, content, *, for_failure=False, **kwargs):
         if str(execution_id).endswith(":recovery"):
             raise RuntimeError("recovery queue busy")
-        return orig_enqueue(execution_id, jb, content, for_failure=for_failure)
+        return orig_enqueue(execution_id, jb, content, for_failure=for_failure, **kwargs)
 
     with cron_jobs.use_cron_store(tmp_path), \
          patch("cron.delivery_queue.enqueue", side_effect=flaky_enqueue):
@@ -934,17 +956,18 @@ def test_recovery_enqueue_error_does_not_break_primary_delivery(monkeypatch, tmp
         stored = cron_jobs.get_job(job["id"])
         assert stored["last_status"] == "ok"
         assert stored["failure_streak"] == 0
-        assert "failure_alert_sent" not in stored
+        assert (stored.get("failure_alert_state") or {}).get("recovery_pending")
 
 
 def test_stale_failure_alert_sent_cleared_when_new_streak_starts(monkeypatch, tmp_path, cron_owner):
-    """A stale failure_alert_sent left over when failure_streak == 0 must be cleared when a new
-    withheld streak starts so healing does not send a spurious recovery notice (LOW 5)."""
+    """A stale alert_status='delivered' left over when failure_streak == 0 must be cleared when a
+    new withheld streak starts so healing does not send a spurious recovery notice (LOW 5)."""
     _point_stores(monkeypatch, tmp_path)
     deliveries: list[tuple[str, bool]] = []
     job = _make_job(
         id="stale-flag", name="stale flag job",
-        failure_alert_after=3, failure_streak=0, failure_alert_sent=True,
+        failure_alert_after=3, failure_streak=0,
+        failure_alert_state={"streak_id": "stale-s", "scheduled_failures": 3, "alert_status": "delivered"},
     )
 
     with cron_jobs.use_cron_store(tmp_path):
@@ -953,10 +976,10 @@ def test_stale_failure_alert_sent_cleared_when_new_streak_starts(monkeypatch, tm
         assert deliveries == []
         stored = cron_jobs.get_job(job["id"])
         assert stored["failure_streak"] == 1
-        assert "failure_alert_sent" not in stored
+        assert (stored.get("failure_alert_state") or {}).get("alert_status") == "none"
 
         _run_agent_tick(job["id"], tmp_path, deliveries, final_response="[SILENT]")
-        assert deliveries == [], "stale failure_alert_sent must not trigger a recovery notice"
+        assert deliveries == [], "stale alert state must not trigger a recovery notice"
 
 
 def test_cron_list_shows_inherited_global_threshold(tmp_path, monkeypatch, capsys):
@@ -1253,6 +1276,224 @@ def test_explicit_http_401_alerts_immediately_while_proxy_401_and_bare_403_stay_
     ):
         assert immediate_failure_class(job, transient_msg) is None, transient_msg
         assert should_withhold_failure_alert(job, transient_msg) is True, transient_msg
+
+
+# ── Review round 2: unified per-streak state (H3, M1, M4) ──────────────────
+
+
+def _run_agent_tick_no_drain(
+    job_id: str,
+    tmp_path: Path,
+    *,
+    error: str | None = None,
+    final_response: str = "[SILENT]",
+) -> None:
+    """Run one real scheduler tick WITHOUT draining the delivery queue yet."""
+    stored = cron_jobs.get_job(job_id)
+    assert stored is not None
+    mcp_target = (
+        "tools.mcp.discovery.discover_mcp_tools"
+        if importlib.util.find_spec("tools.mcp.discovery") is not None
+        else "tools.mcp.manager.discover_mcp_tools"
+    )
+    with cron_jobs.use_cron_store(tmp_path), \
+         patch("cron.scheduler._hermes_home", tmp_path), \
+         patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
+         patch("hermes_cli.env_loader.load_hermes_dotenv"), \
+         patch("hermes_cli.env_loader.reset_secret_source_cache"), \
+         patch(mcp_target, return_value=[]), \
+         patch("hermes_cli.runtime_provider.resolve_runtime_provider",
+               return_value={
+                   "api_key": "test-key",
+                   "base_url": "https://example.invalid/v1",
+                   "provider": "openrouter",
+                   "api_mode": "chat_completions",
+               }), \
+         patch("run_agent.AIAgent") as mock_agent_cls:
+        mock_agent = MagicMock()
+        if error is not None:
+            mock_agent.run_conversation.side_effect = RuntimeError(error)
+        else:
+            mock_agent.run_conversation.return_value = {"final_response": final_response}
+        mock_agent_cls.return_value = mock_agent
+        sched.run_one_job(dict(stored))
+
+
+def test_delayed_failure_alert_delivered_after_recovery_enqueues_recovery_once(
+    monkeypatch, tmp_path, cron_owner,
+):
+    """H3: if the Nth failure alert sits queued while a subsequent tick succeeds, draining
+    the delayed failure alert must enqueue and deliver that streak's recovery notice once;
+    if the delayed alert fails delivery instead, no recovery notice is sent."""
+    _point_stores(monkeypatch, tmp_path)
+
+    # Case 1: delayed failure alert delivers after healing -> recovery notice follows once.
+    deliveries: list[tuple[str, bool]] = []
+    job = _make_job(id="delayed-heal", name="delayed heal", failure_alert_after=2)
+
+    def fake_deliver_ok(jb, content, adapters=None, loop=None, *, for_failure=False):
+        deliveries.append((content, bool(for_failure)))
+
+    with cron_jobs.use_cron_store(tmp_path):
+        cron_jobs.save_jobs([job])
+        _run_agent_tick_no_drain(job["id"], tmp_path, error="ConnectTimeout: blip 1")
+        _run_agent_tick_no_drain(job["id"], tmp_path, error="ConnectTimeout: blip 2")
+        # Streak heals BEFORE the queued Nth failure alert is drained.
+        _run_agent_tick_no_drain(job["id"], tmp_path, final_response="[SILENT]")
+        assert cron_jobs.get_job(job["id"])["failure_streak"] == 0
+
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
+             patch("cron.scheduler._deliver_result", side_effect=fake_deliver_ok):
+            sched.drain_delivery_queue(adapters={}, loop=None)
+            sched.drain_delivery_queue(adapters={}, loop=None)
+
+        assert len(deliveries) == 2, f"expected failure alert + 1 recovery notice, got {deliveries!r}"
+        assert deliveries[0][1] is True and "working again" not in deliveries[0][0].lower()
+        assert deliveries[1][1] is True and "working again" in deliveries[1][0].lower()
+        assert "failure_alert_state" not in cron_jobs.get_job(job["id"])
+
+    # Case 2: delayed failure alert fails delivery after healing -> no recovery notice.
+    fail_deliveries: list[tuple[str, bool]] = []
+    job2 = _make_job(id="delayed-heal-fail", name="delayed heal fail", failure_alert_after=2)
+
+    def fake_deliver_fail(jb, content, adapters=None, loop=None, *, for_failure=False):
+        if "working again" in content.lower():
+            fail_deliveries.append((content, bool(for_failure)))
+            return None
+        return "adapter down"
+
+    with cron_jobs.use_cron_store(tmp_path):
+        cron_jobs.save_jobs([job2])
+        _run_agent_tick_no_drain(job2["id"], tmp_path, error="ConnectTimeout: blip 1")
+        _run_agent_tick_no_drain(job2["id"], tmp_path, error="ConnectTimeout: blip 2")
+        _run_agent_tick_no_drain(job2["id"], tmp_path, final_response="[SILENT]")
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
+             patch("cron.scheduler._deliver_result", side_effect=fake_deliver_fail):
+            sched.drain_delivery_queue(adapters={}, loop=None)
+            sched.drain_delivery_queue(adapters={}, loop=None)
+        assert fail_deliveries == []
+        assert "failure_alert_state" not in cron_jobs.get_job(job2["id"])
+
+
+def test_one_alert_per_streak_across_different_errors_with_retry_on_delivery_failure(
+    monkeypatch, tmp_path, cron_owner,
+):
+    """M1: a failing streak sends at most one transient alert even when later runs fail with
+    different errors or while an alert is still queued; a retry is allowed only after delivery
+    is confirmed failed, and non-transient errors still alert immediately."""
+    _point_stores(monkeypatch, tmp_path)
+
+    # A. N=2: 2 DNS failures + 1 different DB failure -> only 1 alert; then non-transient 401 -> immediate alert.
+    deliveries: list[tuple[str, bool]] = []
+    job_a = _make_job(id="m1-one-per-streak", name="m1 streak", failure_alert_after=2)
+    with cron_jobs.use_cron_store(tmp_path):
+        cron_jobs.save_jobs([job_a])
+        _run_agent_tick(job_a["id"], tmp_path, deliveries, error="socket.gaierror: DNS failed 1")
+        assert deliveries == []
+        _run_agent_tick(job_a["id"], tmp_path, deliveries, error="socket.gaierror: DNS failed 2")
+        assert len(deliveries) == 1
+        _run_agent_tick(job_a["id"], tmp_path, deliveries, error="OperationalError: database connection reset")
+        assert len(deliveries) == 1, "different transient error in same alerted streak must not re-alert"
+        _run_agent_tick(job_a["id"], tmp_path, deliveries, error="HTTP 401 Unauthorized")
+        assert len(deliveries) == 2, "non-transient class must still alert immediately"
+
+    # B. Pending (undrained) alert blocks a second transient alert on run N+1.
+    pending_deliveries: list[tuple[str, bool]] = []
+    job_b = _make_job(id="m1-pending", name="m1 pending", failure_alert_after=2)
+
+    def fake_deliver_b(jb, content, adapters=None, loop=None, *, for_failure=False):
+        pending_deliveries.append((content, bool(for_failure)))
+
+    with cron_jobs.use_cron_store(tmp_path):
+        cron_jobs.save_jobs([job_b])
+        _run_agent_tick_no_drain(job_b["id"], tmp_path, error="socket.gaierror: DNS failed 1")
+        _run_agent_tick_no_drain(job_b["id"], tmp_path, error="socket.gaierror: DNS failed 2")
+        _run_agent_tick_no_drain(job_b["id"], tmp_path, error="OperationalError: database reset")
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
+             patch("cron.scheduler._deliver_result", side_effect=fake_deliver_b):
+            sched.drain_delivery_queue(adapters={}, loop=None)
+        assert len(pending_deliveries) == 1, "pending alert must suppress duplicate on next run"
+
+    # C. Failed delivery allows retry on the next failed run, then suppresses once delivered.
+    retry_deliveries: list[tuple[str, bool]] = []
+    job_c = _make_job(id="m1-retry-failed", name="m1 retry failed", failure_alert_after=2)
+    with cron_jobs.use_cron_store(tmp_path):
+        cron_jobs.save_jobs([job_c])
+        _run_agent_tick(job_c["id"], tmp_path, retry_deliveries, error="ConnectTimeout: blip 1")
+        _run_agent_tick(
+            job_c["id"], tmp_path, retry_deliveries, error="ConnectTimeout: blip 2", delivery_fails=True,
+        )
+        assert retry_deliveries == []
+        _run_agent_tick(job_c["id"], tmp_path, retry_deliveries, error="OperationalError: database reset")
+        assert len(retry_deliveries) == 1, "confirmed failed delivery must allow retry on next failure"
+        _run_agent_tick(job_c["id"], tmp_path, retry_deliveries, error="ReadTimeout: another blip")
+        assert len(retry_deliveries) == 1, "once retry succeeds, subsequent transient failures stay silent"
+
+
+def test_recovery_enqueue_error_persists_pending_recovery_and_retries_until_success(
+    monkeypatch, tmp_path, cron_owner,
+):
+    """M4: a transient failure while enqueueing the recovery notice must NOT break primary
+    delivery and must persist a pending recovery that retries idempotently until it succeeds."""
+    _point_stores(monkeypatch, tmp_path)
+    deliveries: list[tuple[str, bool]] = []
+    job = _make_job(
+        id="m4-rec-retry", name="m4 recovery retry",
+        deliver="slack:reports", failure_alert_after=2,
+    )
+    orig_enqueue = delivery_queue.enqueue
+    fail_recovery = {"active": True}
+
+    def flaky_enqueue(execution_id, jb, content, *, for_failure=False, **kwargs):
+        if fail_recovery["active"] and str(execution_id).endswith(":recovery"):
+            raise RuntimeError("recovery queue temporarily unavailable")
+        return orig_enqueue(execution_id, jb, content, for_failure=for_failure, **kwargs)
+
+    def fake_deliver(jb, content, adapters=None, loop=None, *, for_failure=False):
+        deliveries.append((content, bool(for_failure)))
+
+    with cron_jobs.use_cron_store(tmp_path):
+        cron_jobs.save_jobs([job])
+        # Build alerted streak of 2 failures.
+        _run_agent_tick(job["id"], tmp_path, deliveries, error="ConnectTimeout: blip 1")
+        _run_agent_tick(job["id"], tmp_path, deliveries, error="ConnectTimeout: blip 2")
+        assert len(deliveries) == 1
+
+        # Healthy run while recovery enqueue fails: primary report still delivers, recovery is persisted.
+        with patch("cron.delivery_queue.enqueue", side_effect=flaky_enqueue):
+            _run_agent_tick(job["id"], tmp_path, deliveries, final_response="Healthy report")
+        assert deliveries[1] == ("Healthy report", False)
+        assert len(deliveries) == 2
+        stored = cron_jobs.get_job(job["id"])
+        assert stored["last_status"] == "ok"
+        assert stored["failure_streak"] == 0
+        assert (stored.get("failure_alert_state") or {}).get("recovery_pending"), (
+            f"pending recovery must be persisted after enqueue error: {stored!r}"
+        )
+
+        # Retry while queue is still failing: stays pending, no duplicate primary delivery.
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
+             patch("cron.delivery_queue.enqueue", side_effect=flaky_enqueue), \
+             patch("cron.scheduler._deliver_result", side_effect=fake_deliver):
+            sched.drain_delivery_queue(adapters={}, loop=None)
+        assert len(deliveries) == 2
+        assert (cron_jobs.get_job(job["id"]).get("failure_alert_state") or {}).get("recovery_pending")
+
+        # Queue recovers: next drain flushes pending recovery once and clears persisted state.
+        fail_recovery["active"] = False
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
+             patch("cron.scheduler._deliver_result", side_effect=fake_deliver):
+            sched.drain_delivery_queue(adapters={}, loop=None)
+            sched.drain_delivery_queue(adapters={}, loop=None)
+        assert len(deliveries) == 3
+        assert deliveries[2][1] is True and "working again" in deliveries[2][0].lower()
+        assert "failure_alert_state" not in cron_jobs.get_job(job["id"])
+
 
 
 

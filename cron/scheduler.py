@@ -404,24 +404,11 @@ def _mark_incident_alerted(incident_id: Optional[str]) -> None:
         logger.debug("Failed marking incident %s alerted: %s", incident_id, exc)
 
 
-def _mark_failure_alert_delivered(job_id: Optional[str], *, delivered: bool = True) -> None:
-    """Best-effort: record that a failure alert was actually delivered for the active streak."""
-    if not delivered:
-        return
-    from cron.failure_alert_threshold import mark_failure_alert_delivered
-
-    mark_failure_alert_delivered(job_id)
-
-
 def _failure_alert_mark_kwarg(job: dict, delivery_outcome: Optional[str]) -> dict:
-    """``{"failure_alert_delivered": True}`` when *job* opts into threshold > 1 and delivered."""
-    from cron.failure_alert_threshold import should_record_failure_alert_delivered
+    """``mark_job_run`` kwargs recording failure alert state when *job* opts into threshold > 1."""
+    from cron.failure_alert_threshold import failure_alert_mark_kwargs
 
-    return (
-        {"failure_alert_delivered": True}
-        if should_record_failure_alert_delivered(job, delivery_outcome)
-        else {}
-    )
+    return failure_alert_mark_kwargs(job, delivery_outcome)
 
 
 class CronPromptInjectionBlocked(Exception):
@@ -1366,7 +1353,9 @@ def _reclaim_fds_best_effort() -> None:
 def drain_delivery_queue(adapters, loop) -> int:
     """Send queued worker results through this gateway's live adapters."""
     from cron.delivery_queue import _path, drain
+    from cron.failure_alert_threshold import flush_pending_recoveries
 
+    flush_pending_recoveries(adapters=adapters, loop=loop)
     # Only restart-safe workers create the queue file.  Every gateway (macOS,
     # Windows, launchd, Docker) runs this housekeeping tick, so skip the sqlite
     # open/create entirely until a worker has actually queued something.
@@ -2967,6 +2956,7 @@ class _RunDelivery:
     incident_acked: bool = False
     failure_incident_id: Optional[str] = None
     side_effect_ownership_lost: bool = False
+    recovery_enqueued: bool = True
 
 
 def _save_compose_deliver(
@@ -3031,7 +3021,7 @@ def _save_compose_deliver(
     if d.success:
         from cron.failure_alert_threshold import maybe_deliver_recovery_notice
 
-        maybe_deliver_recovery_notice(
+        d.recovery_enqueued = maybe_deliver_recovery_notice(
             job, fence, final_response, adapters=adapters, loop=loop,
         )
 
@@ -3041,6 +3031,7 @@ def _save_compose_deliver(
     execution_id = job.get('execution_id')
     if execution_id and not job.get('no_agent'):
         from cron.delivery_queue import enqueue
+        from cron.failure_alert_threshold import queued_alert_streak_id
         # Nothing to send: an origin-less job is ``not_configured``, never a queued "delivery".
         if d.unresolved_origin or _normalize_deliver_value(
                 _delivery_lane_value(job, for_failure=not d.success)) == "local":
@@ -3048,12 +3039,19 @@ def _save_compose_deliver(
         queued_job = dict(job)
         if d.failure_incident_id:
             queued_job["_failure_incident_id"] = d.failure_incident_id
+        alert_streak_id = queued_alert_streak_id(job, for_failure=not d.success)
         # The queue row IS the send: publish it under the same fence as a direct send, so a claim
         # stolen after the lost() sample above cannot leave this stale fire's notice queued.
         with fence.side_effect_fence() as owns_delivery:
             if not owns_delivery:
                 raise _FireClaimLostDuringSideEffect
-            queued = enqueue(execution_id, queued_job, deliver_content, for_failure=not d.success)
+            queued = enqueue(
+                execution_id,
+                queued_job,
+                deliver_content,
+                for_failure=not d.success,
+                alert_streak_id=alert_streak_id,
+            )
             # The queue owns this send even if subsequent bookkeeping fails.
             d.delivery_attempted = True
         job['last_delivery_queued'] = {'canonical': {'status': queued['status'], 'execution_id': execution_id}}

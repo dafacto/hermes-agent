@@ -26,14 +26,10 @@ _LEDGER_OUTCOME = {
 }
 
 
-def _settle_job_record(
-    job_id: str, execution_id: str, delivery_error: Optional[str], *,
-    failure_alert_delivered: bool = False,
-) -> bool:
+def _settle_job_record(job_id: str, execution_id: str, delivery_error: Optional[str]) -> bool:
     """Stamp the outcome onto the job only while *execution_id* is still its current run:
     the ledger's latest attempt for the job AND the job's latest recorded completion."""
     from cron.executions import latest_execution
-    from cron.failure_alert_threshold import ALERT_SENT_FIELD, resolve_failure_alert_after
     from cron.jobs import _with_job, save_jobs
     from cron.jobs_error_text import sanitize_persisted_error
 
@@ -51,27 +47,18 @@ def _settle_job_record(
         status = job.get("last_status")
         if status == "delivery_queued":
             status = "delivery_failed" if delivery_error else "ok"
-        mark_alert_sent = (
-            failure_alert_delivered
-            and int(job.get("failure_streak") or 0) > 0
-            and resolve_failure_alert_after(job) > 1
-            and not job.get(ALERT_SENT_FIELD)
-        )
-        if ((status, delivery_error) == (job.get("last_status"), job.get("last_delivery_error"))
-                and not mark_alert_sent):
+        if (status, delivery_error) == (job.get("last_status"), job.get("last_delivery_error")):
             return True
         job["last_status"] = status
         job["last_delivery_error"] = delivery_error
-        if mark_alert_sent:
-            job[ALERT_SENT_FIELD] = True
         save_jobs(jobs)
         return True
 
     return bool(_with_job(job_id, apply, missing=False))
 
 
-def _terminal(execution_id: str) -> Optional[tuple[str, Optional[str], bool]]:
-    """``(ledger_outcome, delivery_error, failure_alert_delivered)`` once terminal, else None."""
+def _terminal(execution_id: str) -> Optional[tuple[str, Optional[str], Optional[str], str]]:
+    """``(ledger_outcome, delivery_error, alert_streak_id, queue_status)`` once terminal, else None."""
     from cron.delivery_queue import get_status
 
     row = get_status(str(execution_id))
@@ -80,12 +67,8 @@ def _terminal(execution_id: str) -> Optional[tuple[str, Optional[str], bool]]:
     delivery_error = None
     if row["status"] in ("failed", "unknown"):
         delivery_error = str(row.get("error") or f"delivery {row['status']}")
-    failure_alert_delivered = (
-        row["status"] == "delivered"
-        and bool(row.get("for_failure"))
-        and not str(execution_id).endswith(":recovery")
-    )
-    return _LEDGER_OUTCOME[row["status"]], delivery_error, failure_alert_delivered
+    alert_streak_id = row.get("alert_streak_id") or None
+    return _LEDGER_OUTCOME[row["status"]], delivery_error, alert_streak_id, row["status"]
 
 
 def settled_outcome(execution_id: str) -> Optional[str]:
@@ -101,13 +84,17 @@ def settle_queued_delivery(job_id: Optional[str], execution_id: Optional[str]) -
     terminal = _terminal(str(execution_id))
     if terminal is None:
         return False
+    ledger_outcome, delivery_error, alert_streak_id, queue_status = terminal
     from cron.executions import settle_delivery_outcome
 
-    settle_delivery_outcome(str(execution_id), terminal[0])
-    _settle_job_record(
-        str(job_id), str(execution_id), terminal[1],
-        failure_alert_delivered=terminal[2],
-    )
+    settle_delivery_outcome(str(execution_id), ledger_outcome)
+    _settle_job_record(str(job_id), str(execution_id), delivery_error)
+    if alert_streak_id:
+        from cron.failure_alert_threshold import settle_failure_alert_delivery
+
+        settle_failure_alert_delivery(
+            str(job_id), streak_id=str(alert_streak_id), queue_status=queue_status,
+        )
     return True
 
 

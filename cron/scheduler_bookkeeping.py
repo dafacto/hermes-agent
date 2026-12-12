@@ -118,9 +118,9 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
         # A drain that already finished this send (cron/delivery_outcome.py) is the real outcome.
         delivery_outcome = settled_outcome(execution_id) or "queued"
     if not d.success:
-        from cron.failure_alert_threshold import should_record_failure_alert_delivered
-        if should_record_failure_alert_delivered(job, delivery_outcome):
-            mark_kwargs["failure_alert_delivered"] = True
+        mark_kwargs.update(scheduler._failure_alert_mark_kwarg(job, delivery_outcome))
+    elif not d.recovery_enqueued:
+        mark_kwargs["recovery_enqueued"] = False
     # A run that removed its own record has nothing left to mark; the delivery above is its result.
     marked = scheduler.self_removal_delivery_allowed(job["id"]) or scheduler.mark_job_run(
         job["id"], d.success, d.error, **mark_kwargs)

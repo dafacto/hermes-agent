@@ -2370,7 +2370,8 @@ def note_fire_forward_failure(job_id: str, detail: str) -> bool:
 def _record_run_outcome(
     job: dict[str, Any], success: bool, error: Optional[str], delivery_error: Optional[str],
     status: Optional[str], now: str, *, ladder_rung: bool = False,
-    failure_alert_delivered: bool = False,
+    failure_alert_status: Optional[str] = None, failure_alert_streak_id: Optional[str] = None,
+    execution_id: Optional[str] = None, recovery_enqueued: bool = True,
 ) -> None:
     """Stamp one completed run onto *job*: status fields, failure streak, alert markers, claims."""
     job["last_run_at"] = now
@@ -2389,7 +2390,6 @@ def _record_run_outcome(
         # the forward-failure stamp so it only describes CURRENT auto-fire health.
         job.pop("preflight_alerted", None)
         job.pop("last_fire_error", None)
-        job.pop("failure_alert_sent", None)
         job["failure_streak"] = 0
     elif not cancelled:
         # Consecutive agent-failure streak; delivery failures do NOT count
@@ -2403,7 +2403,9 @@ def _record_run_outcome(
         job["last_failure"] = {"at": now, "detail": jobs_error_text.sanitize_persisted_error(error) or (status or "run failed")}
     update_threshold_streak_on_run(
         job, success=success, cancelled=cancelled, ladder_rung=ladder_rung,
-        prior_streak=prior_streak, failure_alert_delivered=failure_alert_delivered,
+        prior_streak=prior_streak, failure_alert_status=failure_alert_status,
+        failure_alert_streak_id=failure_alert_streak_id, execution_id=execution_id,
+        recovery_enqueued=recovery_enqueued,
     )
     job["last_delivery_error"] = jobs_error_text.sanitize_persisted_error(delivery_error)
     # Clear both claims: the run is over, so the job is claimable again.
@@ -2479,7 +2481,9 @@ def mark_job_run(
     ladder_rung: bool = False,
     quota_hold_seconds: Optional[float] = None,
     recover_consumed_fire: bool = False,
-    failure_alert_delivered: bool = False,
+    failure_alert_status: Optional[str] = None,
+    failure_alert_streak_id: Optional[str] = None,
+    recovery_enqueued: bool = True,
 ) -> bool:
     """Mark a job as run: update last_run_at/last_status, bump completed, recompute next_run_at,
     and retire the record as a terminal completion when the repeat limit is reached. A manual run
@@ -2518,7 +2522,9 @@ def mark_job_run(
         held = extra_fire.held_markers(job) if extra else {}
         _record_run_outcome(
             job, success, error, delivery_error, status, now,
-            ladder_rung=ladder_rung, failure_alert_delivered=failure_alert_delivered,
+            ladder_rung=ladder_rung, failure_alert_status=failure_alert_status,
+            failure_alert_streak_id=failure_alert_streak_id, execution_id=execution_id,
+            recovery_enqueued=recovery_enqueued,
         )
         job.update(held)  # a run-now queued mid-run is its own fire, not this one
         if execution_id is not None:  # retire ids recovery can no longer replay; latest stays last
