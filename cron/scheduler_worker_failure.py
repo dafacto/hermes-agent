@@ -27,9 +27,8 @@ def record_unknown_worker_outcome(
         scheduler.logger.error("Job '%s': %s", job["id"], error)
         scope_tokens = scheduler._install_fire_secret_scope()
         delivery_error = None
-        delivery_outcome = "suppressed"
         try:
-            delivery_error, delivery_outcome = scheduler._deliver_crash_failure(
+            delivery_error, _ = scheduler._deliver_crash_failure(
                 job, error, adapters=adapters, loop=loop
             )
         finally:
@@ -42,7 +41,6 @@ def record_unknown_worker_outcome(
                 expected_fire_owner=owner,
                 # A ladder re-run's occurrence already counted toward repeat.
                 **({"ladder_rung": True} if is_retry_run(job) else {}),
-                **scheduler._failure_alert_mark_kwarg(job, delivery_outcome),
             )
     return True
 

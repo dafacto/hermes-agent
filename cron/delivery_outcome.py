@@ -57,8 +57,8 @@ def _settle_job_record(job_id: str, execution_id: str, delivery_error: Optional[
     return bool(_with_job(job_id, apply, missing=False))
 
 
-def _terminal(execution_id: str) -> Optional[tuple[str, Optional[str], Optional[str], str]]:
-    """``(ledger_outcome, delivery_error, alert_streak_id, queue_status)`` once terminal, else None."""
+def _terminal(execution_id: str) -> Optional[tuple[str, Optional[str]]]:
+    """``(ledger_outcome, delivery_error)`` once the queue row is terminal, else None."""
     from cron.delivery_queue import get_status
 
     row = get_status(str(execution_id))
@@ -67,8 +67,7 @@ def _terminal(execution_id: str) -> Optional[tuple[str, Optional[str], Optional[
     delivery_error = None
     if row["status"] in ("failed", "unknown"):
         delivery_error = str(row.get("error") or f"delivery {row['status']}")
-    alert_streak_id = row.get("alert_streak_id") or None
-    return _LEDGER_OUTCOME[row["status"]], delivery_error, alert_streak_id, row["status"]
+    return _LEDGER_OUTCOME[row["status"]], delivery_error
 
 
 def settled_outcome(execution_id: str) -> Optional[str]:
@@ -84,17 +83,10 @@ def settle_queued_delivery(job_id: Optional[str], execution_id: Optional[str]) -
     terminal = _terminal(str(execution_id))
     if terminal is None:
         return False
-    ledger_outcome, delivery_error, alert_streak_id, queue_status = terminal
     from cron.executions import settle_delivery_outcome
 
-    settle_delivery_outcome(str(execution_id), ledger_outcome)
-    _settle_job_record(str(job_id), str(execution_id), delivery_error)
-    if alert_streak_id:
-        from cron.failure_alert_threshold import settle_failure_alert_delivery
-
-        settle_failure_alert_delivery(
-            str(job_id), streak_id=str(alert_streak_id), queue_status=queue_status,
-        )
+    settle_delivery_outcome(str(execution_id), terminal[0])
+    _settle_job_record(str(job_id), str(execution_id), terminal[1])
     return True
 
 

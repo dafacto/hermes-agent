@@ -681,22 +681,27 @@ cron:
 **Recovery ("working again") notices:**
 
 - If a withheld streak heals before reaching `N`, nothing is sent.
-- If a failure notice was **actually delivered** for an opted-in job (`N > 1`)
-  and the job later succeeds, Hermes sends a one-line recovery notice
-  (`✅ Cron '<name>' is working again ...`) on the failure delivery lane
-  (`failure_deliver` if set, else `deliver`), even if the healthy run itself
-  returned `[SILENT]`.
-- If the failure alert delivery itself failed, or if the job did not opt in
-  (effective `failure_alert_after` is `1`), no recovery notice is sent —
-  default behaviour for non-opted-in jobs is unchanged.
+- If a failure alert was **queued** (enqueued or handed to delivery) in that
+  failing streak for an opted-in job (`N > 1`) and the job later succeeds,
+  Hermes queues a one-line recovery notice (`✅ Cron '<name>' is working again ...`)
+  on the failure delivery lane (`failure_deliver` if set, else `deliver`), even
+  if the healthy run itself returned `[SILENT]`. Recovery notices use an
+  idempotent queue key per streak so restarts and retries cannot duplicate them.
+- **Accepted trade-off:** recovery is armed when the failure alert is queued
+  rather than waiting for cross-store delivery confirmation, so rarely a
+  recovery notice may arrive after a failure alert whose delivery later failed.
+  If enqueueing the failure alert itself raises, the streak is not marked queued
+  and the next failure retries. Jobs that do not opt in (effective
+  `failure_alert_after` is `1`) send no recovery notice — default behaviour is
+  unchanged.
 
-**Persistence across restarts:** `failure_streak` and per-streak alert state
-(`failure_alert_state`, written only for opted-in jobs) persist in
-`jobs.json`, and incidents persist in `cron/executions.db`, so the consecutive
-count, pending/delivered alert status, and pending recovery notices survive a
-gateway restart and reset cleanly once healed. Each failing streak sends at
-most one transient alert (retrying only if alert delivery fails; non-transient
-error classes still alert immediately).
+**Persistence across restarts:** `failure_streak` and minimal per-streak alert
+state (`failure_alert_state`, written only in `jobs.json` for opted-in jobs)
+persist across restarts, and incidents persist in `cron/executions.db`, so the
+scheduled failure count, alert-queued flag, and any pending recovery retry
+survive a gateway restart and reset cleanly once healed. Each failing streak
+queues at most one transient alert (non-transient error classes still alert
+immediately).
 
 **Non-transient failures alert immediately (regardless of `N`):**
 

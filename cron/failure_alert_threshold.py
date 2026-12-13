@@ -12,9 +12,10 @@ billing exhaustion, invalid/unentitled models, policy/region/TLS/prompt blocks)
 bypass the threshold and alert immediately on run 1.
 
 When an opted-in job (effective threshold > 1) recovers, a "working again"
-recovery notice is sent on the failure delivery lane ONLY if a failure alert was
-actually delivered for that failing streak (``failure_alert_sent``). Jobs that
-do not opt in (effective threshold == 1) keep byte-identical behaviour.
+recovery notice is queued on the failure delivery lane ONLY if a failure alert
+was queued (or handed to delivery) in that failing streak. Jobs that do not opt
+in (effective threshold == 1) keep byte-identical behaviour and persist no new
+keys.
 """
 
 from __future__ import annotations
@@ -30,7 +31,6 @@ FIELD_NAME = "failure_alert_after"
 ALERT_STATE_FIELD = "failure_alert_state"
 _LEGACY_ALERT_FIELDS = ("failure_alert_sent", "failure_alert_streak")
 DEFAULT_FAILURE_ALERT_AFTER = 1
-_MAX_PENDING_STREAKS = 8
 
 # Single source of truth for non-transient provider/API failure classes that
 # alert immediately regardless of ``failure_alert_after``. Each requires
@@ -284,43 +284,12 @@ def _store_state(job: dict[str, Any], state: dict[str, Any]) -> None:
     """Persist non-empty ``failure_alert_state`` on *job*, or remove it cleanly when empty."""
     for legacy in _LEGACY_ALERT_FIELDS:
         job.pop(legacy, None)
-    for list_key in ("healed_pending", "recovery_pending"):
-        items = state.get(list_key)
-        if not items:
-            state.pop(list_key, None)
-        else:
-            state[list_key] = items[-_MAX_PENDING_STREAKS:]
+    if not state.get("pending_recovery"):
+        state.pop("pending_recovery", None)
     if state:
         job[ALERT_STATE_FIELD] = state
     else:
         job.pop(ALERT_STATE_FIELD, None)
-
-
-def _append_unique_streak(entries: list[dict[str, Any]], streak_id: str, prior_failures: int) -> list[dict[str, Any]]:
-    kept = [e for e in entries if isinstance(e, dict) and e.get("streak_id") != streak_id]
-    kept.append({"streak_id": streak_id, "prior_failures": max(1, int(prior_failures))})
-    return kept[-_MAX_PENDING_STREAKS:]
-
-
-def active_streak_id(job: dict[str, Any]) -> str:
-    """Stable identifier for *job*'s current failing streak (reused across runs until healed)."""
-    if int(job.get("failure_streak") or 0) > 0:
-        existing = _get_state(job).get("streak_id")
-        if existing:
-            return str(existing)
-    staged = job.get("_active_alert_streak_id")
-    if staged:
-        return str(staged)
-    sid = str(job.get("execution_id") or uuid.uuid4().hex)
-    job["_active_alert_streak_id"] = sid
-    return sid
-
-
-def queued_alert_streak_id(job: dict[str, Any], *, for_failure: bool) -> Optional[str]:
-    """Durable streak id attached to queued failure alerts for opted-in jobs (None for N=1)."""
-    if not for_failure or resolve_failure_alert_after(job) <= 1:
-        return None
-    return active_streak_id(job)
 
 
 def recovery_queue_key(job_id: str, streak_id: str) -> str:
@@ -341,16 +310,6 @@ def scheduled_failure_count(job: dict[str, Any]) -> int:
     return base if is_retry_run(job) else base + 1
 
 
-def _merge_alert_status(prev: str, incoming: Optional[str]) -> str:
-    if incoming == "delivered":
-        return "delivered"
-    if incoming == "pending":
-        return "delivered" if prev == "delivered" else "pending"
-    if incoming == "failed":
-        return prev if prev in ("delivered", "pending") else "failed"
-    return prev
-
-
 def update_threshold_streak_on_run(
     job: dict[str, Any],
     *,
@@ -358,55 +317,46 @@ def update_threshold_streak_on_run(
     cancelled: bool,
     ladder_rung: bool,
     prior_streak: int,
-    failure_alert_status: Optional[str] = None,
-    failure_alert_streak_id: Optional[str] = None,
+    failure_alert_queued: bool = False,
     execution_id: Optional[str] = None,
     recovery_enqueued: bool = True,
 ) -> None:
     """Advance or clear ``failure_alert_state`` atomically inside ``mark_job_run``.
 
     Default (threshold-1) jobs never persist ``failure_alert_state``.
-    When a new failing streak starts (``prior_streak == 0``), stale active-streak fields are
-    replaced cleanly while preserving any pending healed/recovery entries from earlier streaks.
+    On recovery, active streak fields clear atomically; if the recovery enqueue itself raised,
+    ``pending_recovery`` stays persisted so the next tick retries with the same idempotent key.
     """
     state = _get_state(job)
     if success:
         active_sid = state.pop("streak_id", None)
         sched_fails = state.pop("scheduled_failures", None)
-        alert_status = state.pop("alert_status", None)
-        prior = int(sched_fails or prior_streak or 1)
-        if prior_streak > 0 and active_sid:
-            if alert_status == "pending":
-                state["healed_pending"] = _append_unique_streak(
-                    list(state.get("healed_pending") or []), str(active_sid), prior,
-                )
-            elif alert_status == "delivered" and not recovery_enqueued:
-                state["recovery_pending"] = _append_unique_streak(
-                    list(state.get("recovery_pending") or []), str(active_sid), prior,
-                )
+        was_queued = bool(state.pop("alert_queued", False))
+        if not recovery_enqueued and prior_streak > 0 and was_queued and active_sid:
+            state["pending_recovery"] = {
+                "streak_id": str(active_sid),
+                "prior_failures": max(1, int(sched_fails or prior_streak or 1)),
+            }
         _store_state(job, state)
         return
     if cancelled:
         return
     if resolve_failure_alert_after(job) <= 1:
-        for active_key in ("streak_id", "scheduled_failures", "alert_status"):
+        for active_key in ("streak_id", "scheduled_failures", "alert_queued"):
             state.pop(active_key, None)
         _store_state(job, state)
         return
     if prior_streak == 0:
-        sid = failure_alert_streak_id or job.get("_active_alert_streak_id") or execution_id or uuid.uuid4().hex
+        sid = execution_id or uuid.uuid4().hex
         base = 0
-        prev_status = "none"
+        was_queued = False
     else:
-        sid = (
-            state.get("streak_id") or failure_alert_streak_id
-            or job.get("_active_alert_streak_id") or execution_id or uuid.uuid4().hex
-        )
+        sid = state.get("streak_id") or execution_id or uuid.uuid4().hex
         base = int(state["scheduled_failures"]) if "scheduled_failures" in state else prior_streak
-        prev_status = str(state.get("alert_status") or "none")
+        was_queued = bool(state.get("alert_queued"))
     state["streak_id"] = str(sid)
     state["scheduled_failures"] = base if ladder_rung else base + 1
-    state["alert_status"] = _merge_alert_status(prev_status, failure_alert_status)
+    state["alert_queued"] = bool(was_queued or failure_alert_queued)
     _store_state(job, state)
 
 
@@ -419,10 +369,9 @@ def should_withhold_failure_alert(
 ) -> bool:
     """True when *job*'s failure notice should be withheld.
 
-    Non-transient classes always alert immediately. Otherwise, once a failing streak has a
-    pending or delivered alert, subsequent transient failures in the same streak are withheld
-    (a retry is permitted only after delivery is confirmed failed); before an alert has been
-    sent, failures are withheld until ``scheduled_failure_count(job)`` reaches the threshold.
+    Non-transient classes always alert immediately. Otherwise, once an alert has been queued
+    in this streak, further transient failures stay quiet; before an alert is queued, failures
+    are withheld until ``scheduled_failure_count(job)`` reaches the threshold.
     """
     threshold = resolve_failure_alert_after(job)
     if threshold <= 1:
@@ -431,113 +380,23 @@ def should_withhold_failure_alert(
         job, error, blocked_config=blocked_config, agent_declared=agent_declared,
     ) is not None:
         return False
-    if int(job.get("failure_streak") or 0) > 0:
-        if _get_state(job).get("alert_status") in ("pending", "delivered"):
-            return True
+    if int(job.get("failure_streak") or 0) > 0 and _get_state(job).get("alert_queued"):
+        return True
     # Delivery runs BEFORE mark_job_run updates streaks; exclude retry_unreachable re-runs.
     return scheduled_failure_count(job) < threshold
 
 
-def failure_alert_status_for_outcome(
-    job: dict[str, Any], delivery_outcome: Optional[str],
-) -> Optional[str]:
-    """Map a run's ``delivery_outcome`` to a per-streak alert status for opted-in jobs."""
-    if resolve_failure_alert_after(job) <= 1:
-        return None
-    if delivery_outcome == "delivered":
-        return "delivered"
-    if delivery_outcome == "queued":
-        return "pending"
-    if delivery_outcome == "failed":
-        return "failed"
-    return None
-
-
-def failure_alert_mark_kwargs(job: dict[str, Any], delivery_outcome: Optional[str]) -> dict[str, Any]:
-    """Keyword args passed into ``mark_job_run`` for opted-in failure alert state updates."""
-    status = failure_alert_status_for_outcome(job, delivery_outcome)
-    if status is None:
-        return {}
-    return {
-        "failure_alert_status": status,
-        "failure_alert_streak_id": active_streak_id(job),
-    }
-
-
-def _settle_streak_in_job(job: dict[str, Any], streak_id: str, queue_status: str) -> tuple[bool, bool]:
-    """Apply terminal queue status for *streak_id* onto *job*. Returns ``(mutated, flush_recovery)``."""
-    state = _get_state(job)
-    if int(job.get("failure_streak") or 0) > 0 and state.get("streak_id") == streak_id:
-        prev = str(state.get("alert_status") or "none")
-        if queue_status == "delivered":
-            target = "delivered"
-        elif queue_status in ("failed", "unknown"):
-            target = "delivered" if prev == "delivered" else "failed"
-        else:
-            target = "delivered" if prev == "delivered" else "none"
-        if prev == target:
-            return False, False
-        state["alert_status"] = target
-        _store_state(job, state)
-        return True, False
-
-    healed = list(state.get("healed_pending") or [])
-    matched = next((e for e in healed if isinstance(e, dict) and e.get("streak_id") == streak_id), None)
-    if matched is None:
-        return False, False
-    state["healed_pending"] = [e for e in healed if not (isinstance(e, dict) and e.get("streak_id") == streak_id)]
-    flush_recovery = False
-    if queue_status == "delivered":
-        state["recovery_pending"] = _append_unique_streak(
-            list(state.get("recovery_pending") or []),
-            streak_id,
-            int(matched.get("prior_failures") or 1),
-        )
-        flush_recovery = True
-    _store_state(job, state)
-    return True, flush_recovery
-
-
-def settle_failure_alert_delivery(job_id: Optional[str], *, streak_id: str, queue_status: str) -> bool:
-    """Write a queued failure alert's terminal status back to its streak (active or healed).
-
-    When a delayed alert finishes delivering AFTER its streak already healed, the streak moves
-    to ``recovery_pending`` and is enqueued immediately (and retried on later drains/ticks if
-    the queue is temporarily unavailable).
-    """
-    if not job_id or not streak_id:
-        return False
-    flush_recovery = False
-    try:
-        from cron.jobs import _with_job, save_jobs
-
-        def apply(jobs, _i, job):
-            nonlocal flush_recovery
-            mutated, flush_recovery = _settle_streak_in_job(job, streak_id, queue_status)
-            if mutated:
-                save_jobs(jobs)
-            return mutated
-
-        _with_job(str(job_id), apply, False)
-    except Exception:
-        logger.debug("Failed settling alert streak %s for job %s", streak_id, job_id, exc_info=True)
-        return False
-    if flush_recovery:
-        flush_pending_recoveries(job_id=str(job_id))
-    return True
-
-
 def should_send_recovery_notice(job: dict[str, Any]) -> bool:
-    """True iff *job* opted into a threshold > 1 and a failure alert was delivered for this streak."""
+    """True iff *job* opted into threshold > 1 and a failure alert was queued for this streak."""
     return (
         resolve_failure_alert_after(job) > 1
-        and _get_state(job).get("alert_status") == "delivered"
+        and bool(_get_state(job).get("alert_queued"))
         and int(job.get("failure_streak") or 0) > 0
     )
 
 
 def recovery_notice(job_name: str, job_id: str, prior_failures: int) -> str:
-    """Plain-language "working again" notice sent on recovery after a delivered failure alert."""
+    """Plain-language "working again" notice sent on recovery after a queued failure alert."""
     del job_id  # reserved for parity with scheduler_failure_copy helpers
     runs = "1 failed run" if prior_failures <= 1 else f"{prior_failures} consecutive failed runs"
     return f"✅ Cron '{job_name}' is working again (recovered after {runs})."
@@ -554,68 +413,46 @@ def _recovery_lane_disabled(job: dict[str, Any]) -> bool:
     )
 
 
-def maybe_deliver_recovery_notice(
+def maybe_queue_recovery_notice(
     job: dict[str, Any],
     fence: Any,
     final_response: str,
-    *,
-    adapters: Any,
-    loop: Any,
 ) -> bool:
-    """Deliver a recovery notice on the failure lane when an alerted streak heals.
+    """Queue a recovery notice on the failure lane when an alerted streak heals.
 
-    Returns False ONLY when a recovery notice was owed and enqueueing/delivering failed
-    transiently (so ``mark_job_run`` persists ``recovery_pending`` for retry).
+    All recoveries (agent and ``no_agent``) go through ``delivery_queue.enqueue`` with an
+    idempotent key so restarts and concurrent flushes cannot duplicate them. Returns False
+    ONLY when enqueueing raises (leaving primary delivery intact and persisting
+    ``pending_recovery`` for the next tick).
     """
     if not str(final_response or "").strip() or not should_send_recovery_notice(job):
         return True
     if fence.lost() or _recovery_lane_disabled(job):
         return True
     from cron import scheduler
+    from cron.delivery_queue import enqueue
 
     state = _get_state(job)
     streak_id = str(state.get("streak_id") or job.get("execution_id") or uuid.uuid4().hex)
     prior_failures = int(state.get("scheduled_failures") or job.get("failure_streak") or 1)
     notice = recovery_notice(job.get("name") or job["id"], job["id"], prior_failures)
-    if job.get("execution_id") and not job.get("no_agent"):
-        from cron.delivery_queue import enqueue
-
-        queued_job = {**job, "_recovery_notice": True}
-        try:
-            with fence.side_effect_fence() as owns_delivery:
-                if not owns_delivery:
-                    raise scheduler._FireClaimLostDuringSideEffect
-                enqueue(
-                    recovery_queue_key(job["id"], streak_id),
-                    queued_job,
-                    notice,
-                    for_failure=True,
-                )
-            return True
-        except scheduler._FireClaimLostDuringSideEffect:
-            raise
-        except Exception:
-            logger.warning(
-                "Recovery notice enqueue failed for job %s", job["id"], exc_info=True,
-            )
-            return False
-
+    queued_job = {**job, "_recovery_notice": True}
     try:
         with fence.side_effect_fence() as owns_delivery:
             if not owns_delivery:
                 raise scheduler._FireClaimLostDuringSideEffect
-            err = scheduler._deliver_result(
-                job, notice, adapters=adapters, loop=loop, for_failure=True,
+            enqueue(
+                recovery_queue_key(job["id"], streak_id),
+                queued_job,
+                notice,
+                for_failure=True,
             )
-            if err:
-                logger.warning("Recovery notice delivery failed for job %s: %s", job["id"], err)
-                return False
-            return True
+        return True
     except scheduler._FireClaimLostDuringSideEffect:
         raise
     except Exception:
         logger.warning(
-            "Recovery notice delivery failed for job %s", job["id"], exc_info=True,
+            "Recovery notice enqueue failed for job %s", job["id"], exc_info=True,
         )
         return False
 
@@ -625,11 +462,10 @@ def _clear_pending_recovery(job_id: str, streak_id: str) -> None:
 
     def apply(jobs, _i, job):
         state = _get_state(job)
-        pending = list(state.get("recovery_pending") or [])
-        remaining = [e for e in pending if not (isinstance(e, dict) and e.get("streak_id") == streak_id)]
-        if len(remaining) == len(pending):
+        pending = state.get("pending_recovery")
+        if not isinstance(pending, dict) or pending.get("streak_id") != streak_id:
             return False
-        state["recovery_pending"] = remaining
+        state.pop("pending_recovery", None)
         _store_state(job, state)
         save_jobs(jobs)
         return True
@@ -637,79 +473,40 @@ def _clear_pending_recovery(job_id: str, streak_id: str) -> None:
     _with_job(job_id, apply, False)
 
 
-def _attempt_pending_recovery(
-    job: dict[str, Any], entry: dict[str, Any], *, adapters: Any, loop: Any,
-) -> bool:
-    """Try once to enqueue/send a persisted pending recovery. True iff safe to clear."""
-    streak_id = str(entry.get("streak_id") or "")
-    if not streak_id or _recovery_lane_disabled(job):
-        return True
-    prior_failures = int(entry.get("prior_failures") or 1)
-    notice = recovery_notice(job.get("name") or job["id"], job["id"], prior_failures)
-    if not job.get("no_agent"):
-        from cron.delivery_queue import enqueue
-
-        queued_job = {**job, "_recovery_notice": True}
-        try:
-            enqueue(
-                recovery_queue_key(job["id"], streak_id),
-                queued_job,
-                notice,
-                for_failure=True,
-            )
-            return True
-        except Exception:
-            logger.warning(
-                "Pending recovery enqueue retry failed for job %s", job["id"], exc_info=True,
-            )
-            return False
-    if adapters is None:
-        return False
-    from cron import scheduler
-
-    try:
-        err = scheduler._deliver_result(
-            job, notice, adapters=adapters, loop=loop, for_failure=True,
-        )
-        if err:
-            logger.warning("Pending recovery delivery retry failed for job %s: %s", job["id"], err)
-            return False
-        return True
-    except Exception:
-        logger.warning(
-            "Pending recovery delivery retry failed for job %s", job["id"], exc_info=True,
-        )
-        return False
-
-
-def flush_pending_recoveries(
-    *, adapters: Any = None, loop: Any = None, job_id: Optional[str] = None,
-) -> int:
-    """Retry persisted ``recovery_pending`` entries with their idempotent keys until enqueued."""
+def flush_pending_recoveries() -> int:
+    """Retry any persisted ``pending_recovery`` entry through ``delivery_queue.enqueue``."""
     try:
         from cron.jobs import _current_cron_store, load_jobs
 
         jobs_file = _current_cron_store().jobs_file
         if not jobs_file.exists():
             return 0
-        if '"recovery_pending"' not in jobs_file.read_text(encoding="utf-8-sig", errors="ignore"):
+        if '"pending_recovery"' not in jobs_file.read_text(encoding="utf-8-sig", errors="ignore"):
             return 0
         jobs = load_jobs()
     except Exception:
         logger.debug("Pending recovery scan skipped", exc_info=True)
         return 0
 
+    from cron.delivery_queue import enqueue
+
     flushed = 0
     for job in jobs:
         jid = job.get("id")
-        if not jid or (job_id is not None and jid != job_id):
+        pending = _get_state(job).get("pending_recovery")
+        if not jid or not isinstance(pending, dict):
             continue
-        pending = list(_get_state(job).get("recovery_pending") or [])
-        for entry in pending:
-            if not isinstance(entry, dict):
-                continue
-            sid = str(entry.get("streak_id") or "")
-            if _attempt_pending_recovery(job, entry, adapters=adapters, loop=loop):
-                _clear_pending_recovery(str(jid), sid)
-                flushed += 1
+        sid = str(pending.get("streak_id") or "")
+        if not sid or _recovery_lane_disabled(job):
+            _clear_pending_recovery(str(jid), sid)
+            continue
+        prior = int(pending.get("prior_failures") or 1)
+        notice = recovery_notice(job.get("name") or str(jid), str(jid), prior)
+        try:
+            enqueue(recovery_queue_key(str(jid), sid), {**job, "_recovery_notice": True}, notice, for_failure=True)
+        except Exception:
+            logger.warning("Pending recovery enqueue retry failed for job %s", jid, exc_info=True)
+            continue
+        _clear_pending_recovery(str(jid), sid)
+        flushed += 1
     return flushed
