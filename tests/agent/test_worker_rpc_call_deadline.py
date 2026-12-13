@@ -32,7 +32,7 @@ def test_ticket_wait_ends_at_the_call_deadline(tmp_path, monkeypatch):
     peer, silent = socket.socketpair()  # The owner's control socket: takes the request, never answers.
     endpoint = SimpleNamespace(profile_id='fixture', instance_id='fixture', control_home=None)
     monkeypatch.setattr(gateway_runtime, 'discover_gateway_endpoint',
-                        lambda home, timeout: SimpleNamespace(state='ready', endpoint=endpoint))
+                        lambda home, timeout, deadline=None: SimpleNamespace(state='ready', endpoint=endpoint))
     monkeypatch.setattr(discovery, 'query_identify', lambda home, timeout: {'pid': -1})
     monkeypatch.setattr(discovery, 'connect_private', lambda home, timeout: peer)
     rpc = WorkerRPC(tmp_path)
@@ -88,7 +88,7 @@ def test_a_send_the_owner_never_takes_ends_at_the_call_deadline(tmp_path, monkey
     owner = _DeafOwner()
     endpoint = SimpleNamespace(api_origin=f'http://127.0.0.1:{owner.port}', control_home=None)
     monkeypatch.setattr(gateway_runtime, 'discover_gateway_endpoint',
-                        lambda home, timeout: SimpleNamespace(state='ready', endpoint=endpoint))
+                        lambda home, timeout, deadline=None: SimpleNamespace(state='ready', endpoint=endpoint))
     monkeypatch.setattr(discovery, 'query_identify', lambda home, timeout: {'pid': -1})
     monkeypatch.setattr(gateway_client, '_session_ticket', lambda home, endpoint, purpose, deadline=None: 'ticket')
     for name in ('NO_PROXY', 'no_proxy', 'HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy',
@@ -180,3 +180,89 @@ def test_private_control_query_without_deadline_keeps_upstream_send_behaviour(tm
     assert gateway_client.private_control_query(tmp_path, b'{"verb":"ping"}\n') == b'{"ok":true}\n'
     assert peer.events[0] == ('sendall', b'{"verb":"ping"}\n')
     assert peer.events[1][0] == 'settimeout'
+
+
+def test_multiplexer_discovery_fallback_honours_remaining_rpc_deadline(tmp_path, monkeypatch):
+    """When direct discovery fails into the multiplexer fallback during WorkerRPC.call_by, the
+    fallback query must receive only the remaining absolute deadline (and skip probing entirely
+    once the deadline is spent)."""
+    from agent.runtime_session_store import WorkerCallDeadline
+    import hermes_cli.gateway_runtime_discovery as discovery
+
+    root = (tmp_path / '.hermes').resolve()
+    profile_home = root / 'profiles' / 'worker'
+    profile_home.mkdir(parents=True)
+
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(time, 'monotonic', lambda: clock.now)
+
+    # Case 1: direct probe consumes 0.7 s of a 1.0 s budget, leaving 0.3 s for multiplexer fallback.
+    seen = []
+
+    def partial_identify(home, timeout):
+        seen.append((home.resolve(), timeout))
+        if home.resolve() == profile_home:
+            clock.now += 0.7
+            raise FileNotFoundError('no direct socket')
+        clock.now += timeout
+        raise TimeoutError()
+
+    monkeypatch.setattr(discovery, 'query_identify', partial_identify)
+    rpc = WorkerRPC(profile_home)
+    try:
+        with pytest.raises(WorkerCallDeadline, match='worker_call_deadline'):
+            rpc.call_by(101.0, 'worker.persist', fixture=True)
+    finally:
+        rpc.close()
+
+    assert len(seen) == 2
+    assert seen[0] == (profile_home, pytest.approx(1.0))
+    assert seen[1] == (root, pytest.approx(0.3))
+
+    # Case 2: direct probe already spent the whole deadline before raising ConnectionRefusedError;
+    # the multiplexer fallback must not probe at all.
+    clock.now = 200.0
+    seen.clear()
+
+    def exhausted_identify(home, timeout):
+        seen.append((home.resolve(), timeout))
+        if home.resolve() == profile_home:
+            clock.now += 1.2
+            raise ConnectionRefusedError('stale socket')
+        raise AssertionError('multiplexer fallback must not run after deadline expired')
+
+    monkeypatch.setattr(discovery, 'query_identify', exhausted_identify)
+    rpc = WorkerRPC(profile_home)
+    try:
+        with pytest.raises(WorkerCallDeadline, match='worker_call_deadline'):
+            rpc.call_by(201.0, 'worker.persist', fixture=True)
+    finally:
+        rpc.close()
+
+    assert seen == [(profile_home, pytest.approx(1.0))]
+
+
+def test_discover_gateway_endpoint_without_deadline_keeps_full_multiplexer_timeout(tmp_path, monkeypatch):
+    """Callers with no deadline keep the unchanged multiplexer fallback timeout."""
+    from hermes_cli import gateway_runtime
+    import hermes_cli.gateway_runtime_discovery as discovery
+
+    root = (tmp_path / '.hermes').resolve()
+    profile_home = root / 'profiles' / 'worker'
+    profile_home.mkdir(parents=True)
+
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(time, 'monotonic', lambda: clock.now)
+    seen = []
+
+    def identify(home, timeout):
+        seen.append((home.resolve(), timeout))
+        if home.resolve() == profile_home:
+            clock.now += 0.7
+            raise FileNotFoundError('no direct socket')
+        raise FileNotFoundError('no multiplexer socket')
+
+    monkeypatch.setattr(discovery, 'query_identify', identify)
+    result = gateway_runtime.discover_gateway_endpoint(profile_home, timeout=2.0)
+    assert result.state == 'absent'
+    assert seen == [(profile_home, 2.0), (root, 2.0)]
