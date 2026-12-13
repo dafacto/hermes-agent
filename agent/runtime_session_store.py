@@ -275,7 +275,10 @@ class WorkerRPC:
         # A served secondary has no socket; its multiplexer's descriptor names it.
         from hermes_cli.gateway_runtime import discover_gateway_endpoint
         # Each step waits up to 5 s, and never past the caller's deadline.
-        discovery = discover_gateway_endpoint(self.home, timeout=_wait_until(deadline, 5))
+        if deadline is None:
+            discovery = discover_gateway_endpoint(self.home, timeout=5)
+        else:
+            discovery = discover_gateway_endpoint(self.home, timeout=_wait_until(deadline, 5), deadline=deadline)
         if discovery.state == 'ready' and discovery.endpoint is not None:
             self.endpoint = discovery.endpoint
         elif discovery.state != 'draining' or self.endpoint is None:
