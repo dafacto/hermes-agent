@@ -56,6 +56,11 @@ class DurableTurnLease:
         # admission, then a timestamp taken BEFORE each successful renewal (the store stamps expiry
         # before its lock wait). Only a successful renewal moves it.
         self._authority_deadline = time.time() + LEASE_TTL_SECONDS if expires_at is None else expires_at
+        # Upper bound on the row's expiry for refused-release retries only: a late renewal gives no
+        # fresh turn authority (``_authority_deadline`` stays put), yet it still extended the row in
+        # the store, so cleanup retries must cover the renewed row expiry.
+        self._release_deadline = self._authority_deadline
+        self._release_retry_exhausted = False
         self.stop = threading.Event()
         self.refresh_interval = float(getattr(agent, "_session_turn_lease_refresh_interval", 60.0))
         self._lock = threading.Lock()
@@ -135,17 +140,34 @@ class DurableTurnLease:
         except Exception:
             logger.error("Failed to release session turn lease (retrying every %.0fs until it lands or "
                          "expires): %s", _RELEASE_RETRY_S, self.session_id, exc_info=True)
+            with self._lock:
+                self._release_retry_exhausted = False
             from agent.periodic_scheduler import schedule
             schedule(self._retry_release, _RELEASE_RETRY_S)
         if getattr(agent, "_active_session_turn_lease_holder", None) == self.holder:
             agent._active_session_turn_lease_holder = None
             agent._active_session_turn_lease_ttl_seconds = None
 
+    def _note_renewed_row(self) -> None:
+        """Record a committed row renewal for cleanup retries (and revive an exhausted retry)."""
+        extended = time.time() + LEASE_TTL_SECONDS
+        reschedule = False
+        with self._lock:
+            self._release_deadline = max(self._release_deadline, extended)
+            if self._release_retry_exhausted:
+                self._release_retry_exhausted = False
+                reschedule = True
+        if reschedule:
+            from agent.periodic_scheduler import schedule
+            schedule(self._retry_release, _RELEASE_RETRY_S)
+
     def _retry_release(self) -> Optional[bool]:
         """One retry of a refused release; False stops it. The release is holder-qualified, so a late
         one never frees a successor's lease, and past the row's expiry any acquirer reclaims it."""
-        if time.time() >= self._authority_deadline:
-            return False
+        with self._lock:
+            if time.time() >= max(self._authority_deadline, self._release_deadline):
+                self._release_retry_exhausted = True
+                return False
         try:
             self._release_row()
         except (OSError, sqlite3.Error, *STORE_FAILURES):
@@ -296,9 +318,12 @@ class DurableTurnLease:
         if guard.settle():
             # The turn was stopped at the expiry margin while this renewal was still out. Whatever
             # it returned, it gives no fresh authority to a turn that has been interrupted.
+            if renewed:
+                self._note_renewed_row()
             logger.warning("Session turn lease renewal returned after its expiry margin: %s", self._current_session_id())
             return False
         if renewed:
+            self._note_renewed_row()
             if time.time() >= self._authority_deadline - _REFRESH_EXPIRY_MARGIN_S:
                 # Landed, but only once the old authority was inside its margin (the guard's timer
                 # hadn't run yet): too late to count as fresh authority.

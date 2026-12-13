@@ -142,7 +142,7 @@ def owner(monkeypatch, owner_db):
         endpoint = SimpleNamespace(api_origin=f'http://127.0.0.1:{server.socket.getsockname()[1]}',
                                    control_home=None)
         monkeypatch.setattr(gateway_runtime, 'discover_gateway_endpoint',
-                            lambda home, timeout: SimpleNamespace(state='ready', endpoint=endpoint))
+                            lambda home, timeout, deadline=None: SimpleNamespace(state='ready', endpoint=endpoint))
         monkeypatch.setattr(discovery, 'query_identify', lambda home, timeout: {'pid': -1})
         monkeypatch.setattr(gateway_client, '_session_ticket',
                             lambda home, endpoint, purpose, deadline=None: 'ticket')
@@ -652,3 +652,116 @@ def test_retryable_refusal_self_heal_respects_renewal_deadline(owner_db, tmp_pat
         store._failure_retryable = False
         store.journal['pending'] = []
         store.close()
+
+
+@pytest.mark.parametrize('late_mode', ['after_guard', 'inside_margin'])
+def test_late_renewal_extends_release_retry_deadline_past_old_expiry(monkeypatch, late_mode):
+    """A late renewal gives no fresh turn authority (_authority_deadline stays at the old expiry),
+    but it did extend the row in the store, so a refused release must keep retrying past the old
+    expiry instead of giving up and leaving the row held for ~5 min."""
+    import sqlite3
+    from agent import periodic_scheduler, turn_facade_lease
+
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(turn_facade_lease, 'time', SimpleNamespace(time=lambda: clock.now))
+    scheduled = []
+
+    def fake_schedule(fn, interval):
+        scheduled.append(fn)
+        return SimpleNamespace(cancel=lambda wait=None: None)
+
+    monkeypatch.setattr(periodic_scheduler, 'schedule', fake_schedule)
+
+    old_expiry = clock.now + 10.0
+    releases = []
+    fail_release = [True]
+
+    class _Store:
+        turn_lease_refresh_patience_cap_s = float('inf')
+
+        def refresh_session_turn_lease(self, session_id, holder, *, ttl_seconds, patience_s):
+            if late_mode == 'after_guard':
+                clock.now = old_expiry - 1.0
+                # Simulate the guard firing while this renewal was still in flight.
+                scheduled[-1]()
+                clock.now = old_expiry + 1.0
+            else:
+                # Returned inside the expiry margin before the guard's timer ran.
+                clock.now = old_expiry - 1.0
+            return True
+
+        def release_session_turn_lease(self, session_id, holder):
+            if fail_release[0]:
+                raise sqlite3.OperationalError('database is locked')
+            releases.append((session_id, holder))
+
+    interrupts = []
+    agent = SimpleNamespace(session_id='owned', interrupt=lambda msg, **kw: interrupts.append(msg))
+    lease = DurableTurnLease(agent, _Store(), 'owned', HOLDER, expires_at=old_expiry)
+    lease.turn_active = True
+
+    assert lease.refresh_tick() is False
+    assert len(interrupts) == 1
+    assert lease._authority_deadline == old_expiry
+
+    # First release attempt is refused and schedules _retry_release.
+    lease.release()
+    retry_fn = scheduled[-1]
+    assert retry_fn == lease._retry_release
+
+    # Past the old expiry, the renewed row is still held; once the lock clears, retry must release it.
+    clock.now = old_expiry + 10.0
+    fail_release[0] = False
+    assert retry_fn() is False
+    assert releases == [('owned', HOLDER)]
+
+
+def test_late_renewal_reschedules_exhausted_release_retry(monkeypatch):
+    """If a refused release already gave up at the old expiry before an in-flight renewal returned
+    True, the late renewal must reschedule release retry against the renewed deadline."""
+    import sqlite3
+    from agent import periodic_scheduler, turn_facade_lease
+
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(turn_facade_lease, 'time', SimpleNamespace(time=lambda: clock.now))
+    scheduled = []
+
+    def fake_schedule(fn, interval):
+        scheduled.append(fn)
+        return SimpleNamespace(cancel=lambda wait=None: None)
+
+    monkeypatch.setattr(periodic_scheduler, 'schedule', fake_schedule)
+
+    old_expiry = clock.now + 10.0
+    releases = []
+    fail_release = [True]
+
+    class _Store:
+        turn_lease_refresh_patience_cap_s = float('inf')
+
+        def refresh_session_turn_lease(self, session_id, holder, *, ttl_seconds, patience_s):
+            # Guard fires, turn unwinds and release() fails, then retry gives up at old_expiry.
+            clock.now = old_expiry - 1.0
+            scheduled[-1]()  # guard.fire()
+            lease.release()
+            clock.now = old_expiry + 1.0
+            assert scheduled[-1]() is False  # first retry_release exhausted at old_expiry
+            fail_release[0] = False
+            return True  # late renewal actually extended the row
+
+        def release_session_turn_lease(self, session_id, holder):
+            if fail_release[0]:
+                raise sqlite3.OperationalError('database is locked')
+            releases.append((session_id, holder))
+
+    interrupts = []
+    agent = SimpleNamespace(session_id='owned', interrupt=lambda msg, **kw: interrupts.append(msg))
+    lease = DurableTurnLease(agent, _Store(), 'owned', HOLDER, expires_at=old_expiry)
+    lease.turn_active = True
+
+    assert lease.refresh_tick() is False
+    assert len(interrupts) == 1
+    assert lease._authority_deadline == old_expiry
+    assert scheduled.count(lease._retry_release) == 2
+    assert scheduled[-1]() is False
+    assert releases == [('owned', HOLDER)]
