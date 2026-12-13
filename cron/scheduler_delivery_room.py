@@ -120,7 +120,7 @@ def deliver_to_room(job: dict, content: str, address: str, *, for_failure: bool 
             return f"{target}: no live Group Chat with that id on this machine"
         job_id = str(job.get("id") or "job")
         # The durable execution id makes a re-delivered run idempotent; direct helper calls get a fresh key.
-        run_key = str(job.get("execution_id") or job.setdefault("_room_run_key", uuid.uuid4().hex))
+        run_key = str(job.get("_delivery_dedup_id") or job.get("execution_id") or job.setdefault("_room_run_key", uuid.uuid4().hex))
         with _handle(store) as handle:
             event = post_scheduled_message(
                 handle, placement=store[1], room_id=room_id, job_id=job_id,

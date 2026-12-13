@@ -1669,3 +1669,207 @@ def test_external_worker_script_delivery_enqueue_then_send_failure_marks_alert_q
         assert stored["failure_streak"] == 2
         assert (stored.get("failure_alert_state") or {}).get("alert_queued") is True
 
+
+# ── Review round 4: HIGH 2, 3, 6 & MED 14 ──────────────────────────────────
+
+
+def test_delayed_failure_drain_does_not_resurrect_resolved_incident(
+    monkeypatch, tmp_path, cron_owner,
+):
+    """HIGH 2: 2 identical failures (undrained) -> success -> delayed drain -> 2 identical
+    failures MUST still alert on the new streak's 2nd failure (both when drain happens before
+    and after the new streak's 1st failure re-opens the incident)."""
+    _point_stores(monkeypatch, tmp_path)
+    deliveries: list[tuple[str, bool]] = []
+    job = _make_job(id="h2-delayed-drain", name="delayed drain", failure_alert_after=2)
+
+    def fake_deliver(jb, content, adapters=None, loop=None, *, for_failure=False):
+        deliveries.append((content, bool(for_failure)))
+
+    with cron_jobs.use_cron_store(tmp_path):
+        cron_jobs.save_jobs([job])
+        # Streak 1: two identical failures; do NOT drain yet.
+        _run_agent_tick_no_drain(job["id"], tmp_path, error="ConnectTimeout: same blip")
+        _run_agent_tick_no_drain(job["id"], tmp_path, error="ConnectTimeout: same blip")
+        # Healthy run resolves the incident and queues a recovery.
+        _run_agent_tick_no_drain(job["id"], tmp_path, final_response="Healthy again")
+        # Delayed drain delivers the old alert + recovery + report.
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
+             patch("cron.scheduler._deliver_result", side_effect=fake_deliver):
+            sched.drain_delivery_queue(adapters={}, loop=None)
+        before_streak2 = len([d for d in deliveries if d[1] and "working again" not in d[0].lower()])
+        assert before_streak2 == 1
+
+        # Streak 2: two more identical failures MUST alert on run 2!
+        _run_agent_tick(job["id"], tmp_path, deliveries, error="ConnectTimeout: same blip")
+        _run_agent_tick(job["id"], tmp_path, deliveries, error="ConnectTimeout: same blip")
+        after_streak2 = len([d for d in deliveries if d[1] and "working again" not in d[0].lower()])
+        assert after_streak2 == 2, f"stale drain resurrected resolved incident: {deliveries!r}"
+
+        # Variant B: streak 3 starts (re-opening incident to detected) BEFORE streak 2's
+        # stale alert drains — the stale drain must still not mark the new streak's incident alerted.
+        job2 = _make_job(id="h2-reopened-drain", name="reopened drain", failure_alert_after=2)
+        cron_jobs.save_jobs([job, job2])
+        d2: list[tuple[str, bool]] = []
+        _run_agent_tick_no_drain(job2["id"], tmp_path, error="ConnectTimeout: same blip B")
+        _run_agent_tick_no_drain(job2["id"], tmp_path, error="ConnectTimeout: same blip B")
+        _run_agent_tick_no_drain(job2["id"], tmp_path, final_response="Healthy B")
+        # Streak 2 run 1 re-opens the incident row to 'detected' before streak 1's alert drains.
+        _run_agent_tick_no_drain(job2["id"], tmp_path, error="ConnectTimeout: same blip B")
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
+             patch("cron.scheduler._deliver_result", side_effect=lambda jb, c, *a, for_failure=False, **kw: d2.append((c, bool(for_failure)))):
+            sched.drain_delivery_queue(adapters={}, loop=None)
+        alerts_before = len([x for x in d2 if x[1] and "working again" not in x[0].lower()])
+        assert alerts_before == 1
+        # Streak 2 run 2 MUST alert!
+        _run_agent_tick(job2["id"], tmp_path, d2, error="ConnectTimeout: same blip B")
+        alerts_after = len([x for x in d2 if x[1] and "working again" not in x[0].lower()])
+        assert alerts_after == 2, f"stale drain poisoned re-opened incident: {d2!r}"
+
+
+def test_bot_chat_recovery_and_normal_output_use_distinct_delivery_ids(
+    monkeypatch, tmp_path, cron_owner,
+):
+    """HIGH 3: on a Bot Chat job, recovery notice and normal output from the same healthy
+    execution must NOT collide on the same downstream Bot Chat delivery_id."""
+    from bots import live_delivery as mailbox
+
+    _point_stores(monkeypatch, tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    seen_by_id: dict[str, str] = {}
+    delivered: list[tuple[str, str, str]] = []
+
+    def strict_deliver(home, owner, message, *, delivery_id, notification_category="result"):
+        if delivery_id in seen_by_id and seen_by_id[delivery_id] != message:
+            raise ValueError("delivery id already belongs to a different payload")
+        seen_by_id[delivery_id] = message
+        delivered.append((delivery_id, notification_category, message))
+        return {"status": "settled", "message": message, "delivery_id": delivery_id,
+                "notification_category": notification_category}
+
+    monkeypatch.setattr(mailbox, "find_canonical_live_owner", lambda home: {"session_id": "bot-1"})
+    monkeypatch.setattr(mailbox, "deliver_to_live_owner", strict_deliver)
+    monkeypatch.setattr("gateway.warning_notifications.warning_notifications_enabled", lambda *a, **k: True)
+
+    job = _make_job(
+        id="h3-bot-chat", name="bot chat job",
+        deliver="bot-chat", failure_alert_after=2,
+    )
+
+    with cron_jobs.use_cron_store(tmp_path):
+        cron_jobs.save_jobs([job])
+        for err in ("ConnectTimeout: blip 1", "ConnectTimeout: blip 2"):
+            _run_agent_tick_no_drain(job["id"], tmp_path, error=err)
+            with patch("cron.scheduler._hermes_home", tmp_path), \
+                 patch("cron.scheduler_delivery._resolve_origin", return_value=None):
+                sched.drain_delivery_queue(adapters={}, loop=None)
+        assert len(delivered) == 1
+
+        _run_agent_tick_no_drain(job["id"], tmp_path, final_response="Daily report payload")
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler_delivery._resolve_origin", return_value=None):
+            sched.drain_delivery_queue(adapters={}, loop=None)
+
+    assert len(delivered) == 3, f"expected alert + recovery + report, got {delivered!r}"
+    rec_and_report = delivered[1:]
+    assert rec_and_report[0][0] != rec_and_report[1][0], "recovery and report collided on delivery_id"
+    texts = [msg for _, _, msg in rec_and_report]
+    assert any("working again" in t.lower() for t in texts)
+    assert any("Daily report payload" in t for t in texts)
+
+
+def test_malformed_pending_recovery_does_not_abort_delivery_queue_drain(
+    monkeypatch, tmp_path,
+):
+    """HIGH 6: an invalid pending_recovery.prior_failures (or other malformed record) must be
+    isolated and must never abort drain_delivery_queue for unrelated queued deliveries."""
+    _point_stores(monkeypatch, tmp_path)
+    bad_job = _make_job(
+        id="h6-bad", name="corrupt pending",
+        failure_alert_after=2,
+        failure_alert_state={
+            "pending_recovery": {"streak_id": "s-bad", "prior_failures": "not-an-int"},
+        },
+    )
+    good_job = _make_job(id="h6-good", name="unrelated job")
+    sent: list[tuple[str, str]] = []
+
+    def fake_deliver(jb, content, adapters=None, loop=None, *, for_failure=False):
+        sent.append((jb["id"], content))
+
+    with cron_jobs.use_cron_store(tmp_path):
+        cron_jobs.save_jobs([bad_job, good_job])
+        delivery_queue.enqueue("exec-good-1", dict(good_job), "Unrelated report", for_failure=False)
+
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
+             patch("cron.scheduler._deliver_result", side_effect=fake_deliver):
+            drained = sched.drain_delivery_queue(adapters={}, loop=None)
+
+    assert drained >= 1
+    assert any(jid == "h6-good" and "Unrelated report" in text for jid, text in sent)
+
+
+def test_flush_pending_recoveries_revalidates_deleted_edited_and_destination_under_fence(
+    monkeypatch, tmp_path,
+):
+    """MED 14: flush_pending_recoveries must revalidate job existence, threshold (>1), and
+    current destination under the job fence rather than acting on a stale snapshot."""
+    from cron.failure_alert_threshold import flush_pending_recoveries
+
+    _point_stores(monkeypatch, tmp_path)
+    j_del = _make_job(
+        id="m14-del", name="deleted job", failure_alert_after=2,
+        failure_alert_state={"pending_recovery": {"streak_id": "s-del", "prior_failures": 2}},
+    )
+    j_n1 = _make_job(
+        id="m14-n1", name="edited to n1", failure_alert_after=2,
+        failure_alert_state={"pending_recovery": {"streak_id": "s-n1", "prior_failures": 2}},
+    )
+    j_dest = _make_job(
+        id="m14-dest", name="edited dest", deliver="slack:old", failure_alert_after=2,
+        failure_alert_state={"pending_recovery": {"streak_id": "s-dest", "prior_failures": 2}},
+    )
+
+    real_load_jobs = cron_jobs.load_jobs
+    mutated = {"done": False}
+
+    def stale_snapshot_then_mutate():
+        # Return the pre-mutation snapshot on the initial scan, then mutate the real store
+        # BEFORE per-job processing runs (simulating concurrent delete/edit).
+        snap = real_load_jobs()
+        if not mutated["done"]:
+            mutated["done"] = True
+            cron_jobs.remove_job("m14-del")
+            updated = [
+                dict(j_n1, failure_alert_after=1),
+                dict(j_dest, deliver="slack:new-ops"),
+            ]
+            cron_jobs.save_jobs(updated)
+        return snap
+
+    enqueued: list[tuple[str, str]] = []
+    real_enqueue = delivery_queue.enqueue
+
+    def spy_enqueue(key, jb, content, *, for_failure=False):
+        enqueued.append((jb["id"], jb.get("deliver")))
+        return real_enqueue(key, jb, content, for_failure=for_failure)
+
+    with cron_jobs.use_cron_store(tmp_path):
+        cron_jobs.save_jobs([j_del, j_n1, j_dest])
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
+             patch("cron.jobs.load_jobs", side_effect=stale_snapshot_then_mutate), \
+             patch("cron.delivery_queue.enqueue", side_effect=spy_enqueue):
+            flush_pending_recoveries()
+
+        assert enqueued == [("m14-dest", "slack:new-ops")], (
+            f"expected only m14-dest with fresh destination, got {enqueued!r}"
+        )
+        # m14-n1's pending_recovery must be cleared without sending.
+        assert "failure_alert_state" not in (cron_jobs.get_job("m14-n1") or {})
+        assert "failure_alert_state" not in (cron_jobs.get_job("m14-dest") or {})
+
+

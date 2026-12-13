@@ -823,7 +823,7 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
         # run_one_job/claim_fire attach the durable execution id before delivery. The
         # transient fallback supports direct helper callers, never deduping recurring
         # runs by their (potentially identical) output or previous last_run timestamp.
-        run_id = job.get("execution_id")
+        run_id = job.get("_delivery_dedup_id") or job.get("execution_id")
         if not run_id:
             run_id = job.setdefault("_bot_chat_run_id", uuid.uuid4().hex)
         key = hashlib.sha256(json.dumps(

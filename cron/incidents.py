@@ -211,6 +211,8 @@ def set_incident_state(incident_id: str, state: str) -> bool:
         ).fetchone()
         if row is None or row["state"] == "closed":
             return False
+        if state == "alerted" and row["state"] == "resolved":
+            return False
         if state == "alerted":
             conn.execute(
                 "UPDATE cron_incidents SET state='alerted', alerted_at=? WHERE id=?",

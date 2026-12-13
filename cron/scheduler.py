@@ -1357,7 +1357,10 @@ def drain_delivery_queue(adapters, loop) -> int:
     from cron.delivery_queue import _path, drain
     from cron.failure_alert_threshold import flush_pending_recoveries
 
-    flush_pending_recoveries()
+    try:
+        flush_pending_recoveries()
+    except Exception:
+        logger.warning("Pending recovery flush failed; continuing queue drain", exc_info=True)
     # Only restart-safe workers create the queue file.  Every gateway (macOS,
     # Windows, launchd, Docker) runs this housekeeping tick, so skip the sqlite
     # open/create entirely until a worker has actually queued something.
@@ -1371,7 +1374,10 @@ def drain_delivery_queue(adapters, loop) -> int:
         # (warning notifications suppressed) is a durable disposition, not an alert.
         if (not error and queued_for_failure
                 and not queued_job.get("_notification_all_targets_suppressed")):
-            _mark_incident_alerted(queued_job.get("_failure_incident_id"))
+            from cron.failure_alert_threshold import should_mark_queued_incident_alerted
+
+            if should_mark_queued_incident_alerted(queued_job):
+                _mark_incident_alerted(queued_job.get("_failure_incident_id"))
         return error
 
     return drain(send)
@@ -3091,6 +3097,8 @@ def _save_compose_deliver(
         queued_job = dict(job)
         if d.failure_incident_id:
             queued_job["_failure_incident_id"] = d.failure_incident_id
+        from cron.failure_alert_threshold import stamp_queued_alert_streak_id
+        stamp_queued_alert_streak_id(queued_job, job, execution_id, success=d.success)
         # The queue row IS the send: publish it under the same fence as a direct send, so a claim
         # stolen after the lost() sample above cannot leave this stale fire's notice queued.
         queued = _enqueue_fenced_delivery(d, fence, execution_id, queued_job, deliver_content)
@@ -3114,18 +3122,8 @@ def _save_compose_deliver(
                 # on the failure path) honor the job's failure_deliver override (NS-788).
                 for_failure=not d.success,
             )
-            if not d.success:
-                enqueued_by_worker = bool(job.pop("_failure_alert_enqueued", False))
-                delivered_directly = (
-                    not d.delivery_error
-                    and not d.unresolved_origin
-                    and not job.get("_notification_all_targets_suppressed")
-                    and _normalize_deliver_value(
-                        _delivery_lane_value(job, for_failure=True)
-                    ) != "local"
-                )
-                if enqueued_by_worker or delivered_directly:
-                    d.failure_alert_queued = True
+            from cron.failure_alert_threshold import record_direct_failure_alert_handoff
+            record_direct_failure_alert_handoff(d)
     except Exception as de:
         if isinstance(de, _FireClaimLostDuringSideEffect):
             raise

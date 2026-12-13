@@ -299,6 +299,86 @@ def recovery_queue_key(job_id: str, streak_id: str) -> str:
     return f"{job_id}:{streak_id}:recovery"
 
 
+def _safe_prior_failures(raw: Any) -> int:
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return 1
+    return max(value, 1)
+
+
+def stamp_queued_alert_streak_id(
+    queued_job: dict[str, Any],
+    job: dict[str, Any],
+    execution_id: Optional[str],
+    *,
+    success: bool,
+) -> None:
+    """Stamp ``_failure_alert_streak_id`` onto *queued_job* for opted-in failure alerts.
+
+    Default (N=1) jobs receive no extra keys so their queued payload stays byte-identical.
+    """
+    if success or resolve_failure_alert_after(job) <= 1:
+        return
+    sid = None
+    if int(job.get("failure_streak") or 0) > 0:
+        sid = _get_state(job).get("streak_id")
+    sid = sid or execution_id
+    if sid:
+        queued_job["_failure_alert_streak_id"] = str(sid)
+
+
+def record_direct_failure_alert_handoff(d: Any) -> None:
+    """Record ``d.failure_alert_queued`` after a direct or external-worker delivery attempt."""
+    if d.success:
+        return
+    from cron import scheduler
+
+    job = d.job
+    enqueued_by_worker = bool(job.pop("_failure_alert_enqueued", False))
+    delivered_directly = (
+        not d.delivery_error
+        and not d.unresolved_origin
+        and not job.get("_notification_all_targets_suppressed")
+        and scheduler._normalize_deliver_value(
+            scheduler._delivery_lane_value(job, for_failure=True)
+        ) != "local"
+    )
+    if enqueued_by_worker or delivered_directly:
+        d.failure_alert_queued = True
+
+
+def should_mark_queued_incident_alerted(queued_job: dict[str, Any]) -> bool:
+    """True when a delayed failure alert drain belongs to the job's current streak.
+
+    Prevents a stale queued alert from re-marking an incident alerted after the job healed
+    or moved onto a newer failing streak (which re-opened the same incident row).
+    """
+    queued_sid = queued_job.get("_failure_alert_streak_id")
+    if not queued_sid:
+        return True
+    job_id = queued_job.get("id")
+    if not job_id:
+        return False
+    try:
+        from cron.jobs import get_job
+
+        live = get_job(str(job_id))
+    except Exception:
+        logger.debug("Could not inspect live job %s during incident drain check", job_id, exc_info=True)
+        return True
+    if not isinstance(live, dict):
+        return False
+    live_sid = _get_state(live).get("streak_id")
+    if live_sid and str(live_sid) != str(queued_sid):
+        return False
+    if int(live.get("failure_streak") or 0) == 0:
+        # Allow the run-1 drain race (drain before mark_job_run updates last_run_at);
+        # reject once a newer run completed and left the job healthy.
+        return live.get("last_run_at") == queued_job.get("last_run_at")
+    return True
+
+
 def scheduled_failure_count(job: dict[str, Any]) -> int:
     """Consecutive failed scheduled runs including this run (excluding ``retry_unreachable``
     re-runs). Falls back to ``failure_streak`` when ``failure_alert_state`` is absent."""
@@ -436,15 +516,16 @@ def maybe_queue_recovery_notice(
 
     state = _get_state(job)
     streak_id = str(state.get("streak_id") or job.get("execution_id") or uuid.uuid4().hex)
-    prior_failures = int(state.get("scheduled_failures") or job.get("failure_streak") or 1)
+    prior_failures = _safe_prior_failures(state.get("scheduled_failures") or job.get("failure_streak") or 1)
     notice = recovery_notice(job.get("name") or job["id"], job["id"], prior_failures)
-    queued_job = {**job, "_recovery_notice": True}
+    rec_key = recovery_queue_key(job["id"], streak_id)
+    queued_job = {**job, "_recovery_notice": True, "_delivery_dedup_id": rec_key}
     try:
         with fence.side_effect_fence() as owns_delivery:
             if not owns_delivery:
                 raise scheduler._FireClaimLostDuringSideEffect
             enqueue(
-                recovery_queue_key(job["id"], streak_id),
+                rec_key,
                 queued_job,
                 notice,
                 for_failure=True,
@@ -459,24 +540,55 @@ def maybe_queue_recovery_notice(
         return False
 
 
-def _clear_pending_recovery(job_id: str, streak_id: str) -> None:
+def _flush_one_pending_recovery(job_id: str) -> bool:
+    """Revalidate *job_id* under the store fence, enqueue its pending recovery if still valid,
+    and clear ``pending_recovery`` atomically. Returns True iff a recovery was enqueued."""
+    from cron.delivery_queue import enqueue
     from cron.jobs import _with_job, save_jobs
 
-    def apply(jobs, _i, job):
-        state = _get_state(job)
+    def apply(jobs, _i, live_job):
+        state = _get_state(live_job)
         pending = state.get("pending_recovery")
-        if not isinstance(pending, dict) or pending.get("streak_id") != streak_id:
+        if not isinstance(pending, dict):
+            if "pending_recovery" in state:
+                state.pop("pending_recovery", None)
+                _store_state(live_job, state)
+                save_jobs(jobs)
+            return False
+        sid = str(pending.get("streak_id") or "").strip()
+        if not sid or resolve_failure_alert_after(live_job) <= 1 or _recovery_lane_disabled(live_job):
+            state.pop("pending_recovery", None)
+            _store_state(live_job, state)
+            save_jobs(jobs)
+            return False
+        prior = _safe_prior_failures(pending.get("prior_failures"))
+        notice = recovery_notice(live_job.get("name") or job_id, job_id, prior)
+        rec_key = recovery_queue_key(job_id, sid)
+        try:
+            enqueue(
+                rec_key,
+                {**live_job, "_recovery_notice": True, "_delivery_dedup_id": rec_key},
+                notice,
+                for_failure=True,
+            )
+        except Exception:
+            logger.warning("Pending recovery enqueue retry failed for job %s", job_id, exc_info=True)
             return False
         state.pop("pending_recovery", None)
-        _store_state(job, state)
+        _store_state(live_job, state)
         save_jobs(jobs)
         return True
 
-    _with_job(job_id, apply, False)
+    return bool(_with_job(job_id, apply, False))
 
 
 def flush_pending_recoveries() -> int:
-    """Retry any persisted ``pending_recovery`` entry through ``delivery_queue.enqueue``."""
+    """Retry any persisted ``pending_recovery`` entry through ``delivery_queue.enqueue``.
+
+    Each job is isolated and revalidated under the store fence so malformed records,
+    deletions, threshold edits to N=1, or destination changes cannot abort the queue drain
+    or deliver against a stale snapshot.
+    """
     try:
         from cron.jobs import _current_cron_store, load_jobs
 
@@ -490,25 +602,16 @@ def flush_pending_recoveries() -> int:
         logger.debug("Pending recovery scan skipped", exc_info=True)
         return 0
 
-    from cron.delivery_queue import enqueue
-
     flushed = 0
     for job in jobs:
+        if not isinstance(job, dict):
+            continue
         jid = job.get("id")
-        pending = _get_state(job).get("pending_recovery")
-        if not jid or not isinstance(pending, dict):
+        if not jid or "pending_recovery" not in _get_state(job):
             continue
-        sid = str(pending.get("streak_id") or "")
-        if not sid or _recovery_lane_disabled(job):
-            _clear_pending_recovery(str(jid), sid)
-            continue
-        prior = int(pending.get("prior_failures") or 1)
-        notice = recovery_notice(job.get("name") or str(jid), str(jid), prior)
         try:
-            enqueue(recovery_queue_key(str(jid), sid), {**job, "_recovery_notice": True}, notice, for_failure=True)
+            if _flush_one_pending_recovery(str(jid)):
+                flushed += 1
         except Exception:
-            logger.warning("Pending recovery enqueue retry failed for job %s", jid, exc_info=True)
-            continue
-        _clear_pending_recovery(str(jid), sid)
-        flushed += 1
+            logger.warning("Pending recovery flush failed for job %s", jid, exc_info=True)
     return flushed
