@@ -2401,6 +2401,8 @@ def _record_run_outcome(
         # survives success (latest failure wins); the recency window is the consumer's
         # call. Delivery failures keep their own sticky last_delivery_error.
         job["last_failure"] = {"at": now, "detail": jobs_error_text.sanitize_persisted_error(error) or (status or "run failed")}
+        if status == "blocked_config" and failure_alert_queued:
+            job["preflight_alerted"] = True
     update_threshold_streak_on_run(
         job, success=success, cancelled=cancelled, ladder_rung=ladder_rung,
         prior_streak=prior_streak, failure_alert_queued=failure_alert_queued,

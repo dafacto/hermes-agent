@@ -101,6 +101,21 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
         mark_kwargs["expected_fire_owner"] = fire_owner
     if d.blocked_config:
         mark_kwargs["status"] = "blocked_config"
+    if not d.success:
+        if d.failure_alert_queued:
+            from cron.failure_alert_threshold import resolve_failure_alert_after
+            if resolve_failure_alert_after(job) > 1:
+                mark_kwargs["failure_alert_queued"] = True
+    elif not d.recovery_enqueued:
+        mark_kwargs["recovery_enqueued"] = False
+    # A run that removed its own record has nothing left to mark; the delivery above is its result.
+    marked = scheduler.self_removal_delivery_allowed(job["id"]) or scheduler.mark_job_run(
+        job["id"], d.success, d.error, **mark_kwargs)
+    if fire_owner is not None and not marked:
+        scheduler.finish_execution(
+            execution_id, success=False,
+            error="Fire claim ownership lost before terminal completion.")
+        return True
     delivery_outcome = _classify_delivery_outcome(
         delivery_error=d.delivery_error,
         delivery_queued=job.get("last_delivery_queued"),
@@ -117,21 +132,6 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
     if delivery_outcome == "queued":
         # A drain that already finished this send (cron/delivery_outcome.py) is the real outcome.
         delivery_outcome = settled_outcome(execution_id) or "queued"
-    if not d.success:
-        if d.failure_alert_queued or delivery_outcome == "delivered":
-            from cron.failure_alert_threshold import resolve_failure_alert_after
-            if resolve_failure_alert_after(job) > 1:
-                mark_kwargs["failure_alert_queued"] = True
-    elif not d.recovery_enqueued:
-        mark_kwargs["recovery_enqueued"] = False
-    # A run that removed its own record has nothing left to mark; the delivery above is its result.
-    marked = scheduler.self_removal_delivery_allowed(job["id"]) or scheduler.mark_job_run(
-        job["id"], d.success, d.error, **mark_kwargs)
-    if fire_owner is not None and not marked:
-        scheduler.finish_execution(
-            execution_id, success=False,
-            error="Fire claim ownership lost before terminal completion.")
-        return True
     if delivery_outcome in ("delivered", "not_configured") and not d.success:
         # Failure ping left the process (or had a configured target): mark the incident alerted.
         scheduler._mark_incident_alerted(d.failure_incident_id)

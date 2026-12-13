@@ -161,11 +161,13 @@ def prune_inherited_alert_threshold(record: dict[str, Any]) -> None:
 
 def global_failure_alert_after() -> int:
     """Read ``cron.failure_alert_after`` from config (default 1 = immediate)."""
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+
     try:
         from hermes_cli.config import load_config
 
         cfg = load_config() or {}
-    except Exception:
+    except (Exception, ConfigBackendUnavailable):
         logger.debug("Failed reading cron.failure_alert_after from config", exc_info=True)
         return DEFAULT_FAILURE_ALERT_AFTER
     cron_cfg = cfg.get("cron") if isinstance(cfg, dict) else None

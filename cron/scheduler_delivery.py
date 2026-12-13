@@ -1844,9 +1844,10 @@ def _deliver_result(
         delivery_status = get_status(external_execution)
         if delivery_status and delivery_status["status"] == "suppressed":
             job["_notification_all_targets_suppressed"] = True
+        elif for_failure and delivery_status:
+            job["_failure_alert_enqueued"] = True
         from cron.jobs import get_job
-        refreshed = get_job(job["id"]) or {}
-        job["last_delivery_queued"] = refreshed.get("last_delivery_queued")
+        job["last_delivery_queued"] = (get_job(job["id"]) or {}).get("last_delivery_queued")
         return error
 
     from gateway.config import load_gateway_config

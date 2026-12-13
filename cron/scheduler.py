@@ -1658,20 +1658,47 @@ def _preflight_or_block(job: dict, job_id: str, job_name: str, cfg: dict) -> Opt
         _pf_reason = None
     if not _pf_reason:
         return None
-    return _blocked_config_result(job_id, job_name, _pf_reason)
+    from cron.failure_alert_threshold import resolve_failure_alert_after
+
+    return _blocked_config_result(
+        job_id, job_name, _pf_reason,
+        defer_mark=resolve_failure_alert_after(job) > 1,
+        already_alerted=bool(job.get("preflight_alerted")),
+    )
 
 
-def _blocked_config_result(job_id: str, job_name: str, _pf_reason: str) -> tuple:
-    """The ``blocked_config`` failure tuple for *_pf_reason*, alerting once per job."""
+def _blocked_config_result(
+    job_id: str,
+    job_name: str,
+    _pf_reason: str,
+    *,
+    defer_mark: bool = False,
+    already_alerted: bool = False,
+) -> tuple:
+    """The ``blocked_config`` failure tuple for *_pf_reason*, alerting once per job.
+
+    When *defer_mark* is True (threshold-enabled jobs), only READ the existing
+    ``preflight_alerted`` bit here; ``mark_job_run`` commits it atomically once the
+    alert handoff actually succeeds so an enqueue failure cannot permanently silence it.
+    """
     logger.warning(
         "Job '%s' (ID: %s): BLOCKED by pre-dispatch config validation — %s (no LLM call was made)",
         job_name, job_id, _pf_reason)
-    already_alerted = False
-    try:
-        from cron.jobs import mark_preflight_alerted
-        already_alerted = mark_preflight_alerted(job_id)
-    except Exception:
-        logger.debug("Job '%s': could not persist preflight alert marker", job_id, exc_info=True)
+    if defer_mark:
+        try:
+            from cron.jobs import get_job
+            live = get_job(job_id)
+            if isinstance(live, dict):
+                already_alerted = bool(live.get("preflight_alerted"))
+        except Exception:
+            logger.debug("Job '%s': could not read preflight alert marker", job_id, exc_info=True)
+    else:
+        already_alerted = False
+        try:
+            from cron.jobs import mark_preflight_alerted
+            already_alerted = mark_preflight_alerted(job_id)
+        except Exception:
+            logger.debug("Job '%s': could not persist preflight alert marker", job_id, exc_info=True)
     marker = BLOCKED_CONFIG_SILENT_MARKER if already_alerted else BLOCKED_CONFIG_MARKER
     blocked_doc = (
         f"# Cron Job: {job_name}\n\n"
@@ -2964,8 +2991,9 @@ class _RunDelivery:
 def _enqueue_fenced_delivery(
     d: _RunDelivery, fence: _FireOwnership, execution_id: str, queued_job: dict, deliver_content: str,
 ) -> Optional[dict]:
-    """Enqueue one delivery under *fence*. If enqueueing a threshold-gated failure alert raises,
-    record ``d.delivery_error`` without marking ``failure_alert_queued`` so the next failure retries."""
+    """Enqueue one delivery under *fence*. For threshold-enabled jobs, record non-fence
+    enqueue errors in ``d.delivery_error`` without crashing the run so failed alerts retry
+    and healthy runs keep their success verdict and ``pending_recovery``."""
     from cron.delivery_queue import enqueue
 
     try:
@@ -2977,13 +3005,13 @@ def _enqueue_fenced_delivery(
             d.delivery_attempted = True
             return queued
     except Exception as de:
-        if isinstance(de, _FireClaimLostDuringSideEffect) or d.success:
+        if isinstance(de, _FireClaimLostDuringSideEffect):
             raise
         from cron.failure_alert_threshold import resolve_failure_alert_after
         if resolve_failure_alert_after(d.job) <= 1:
             raise
         d.delivery_error = str(de)
-        logger.error("Failure alert enqueue failed for job %s: %s", d.job["id"], de)
+        logger.error("Delivery enqueue failed for job %s: %s", d.job["id"], de)
         return None
 
 
@@ -3086,6 +3114,18 @@ def _save_compose_deliver(
                 # on the failure path) honor the job's failure_deliver override (NS-788).
                 for_failure=not d.success,
             )
+            if not d.success:
+                enqueued_by_worker = bool(job.pop("_failure_alert_enqueued", False))
+                delivered_directly = (
+                    not d.delivery_error
+                    and not d.unresolved_origin
+                    and not job.get("_notification_all_targets_suppressed")
+                    and _normalize_deliver_value(
+                        _delivery_lane_value(job, for_failure=True)
+                    ) != "local"
+                )
+                if enqueued_by_worker or delivered_directly:
+                    d.failure_alert_queued = True
     except Exception as de:
         if isinstance(de, _FireClaimLostDuringSideEffect):
             raise

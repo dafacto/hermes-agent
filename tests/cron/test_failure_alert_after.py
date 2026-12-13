@@ -1474,11 +1474,198 @@ def test_default_gateway_result_and_receipt_omit_threshold_flags(monkeypatch, tm
     assert res_opted_auth["cron_job_flags"] == {"_auth_error_immediate": True}
 
 
+# ── Review round 4: HIGH 1, 4, 5 & MED 15, 16 ──────────────────────────────
 
 
+def test_preflight_enqueue_failure_does_not_permanently_suppress_opted_in_alert(
+    monkeypatch, tmp_path, cron_owner,
+):
+    """HIGH 1: for opted-in jobs (N>1), preflight_alerted must NOT be committed before
+    successful handoff; if enqueue raises on run 1, run 2 must still deliver the alert and
+    only THEN set preflight_alerted so run 3 stays silent."""
+    from hermes_cli.auth_constants import AuthError
+
+    _point_stores(monkeypatch, tmp_path)
+    deliveries: list[tuple[str, bool]] = []
+    job = _make_job(id="pf-defer", name="pf defer", provider="openrouter", failure_alert_after=3)
+    orig_enqueue = delivery_queue.enqueue
+    fail_once = {"active": True}
+
+    def flaky_enqueue(execution_id, jb, content, *, for_failure=False):
+        if fail_once["active"] and for_failure:
+            fail_once["active"] = False
+            raise RuntimeError("deliveries.db locked")
+        return orig_enqueue(execution_id, jb, content, for_failure=for_failure)
+
+    def fake_deliver(jb, content, adapters=None, loop=None, *, for_failure=False):
+        deliveries.append((content, bool(for_failure)))
+
+    mcp_target = (
+        "tools.mcp.discovery.discover_mcp_tools"
+        if importlib.util.find_spec("tools.mcp.discovery") is not None
+        else "tools.mcp.manager.discover_mcp_tools"
+    )
+    missing_key = AuthError("No credentials stored for openrouter", provider="openrouter")
+
+    with cron_jobs.use_cron_store(tmp_path):
+        cron_jobs.save_jobs([job])
+        for tick in range(3):
+            stored = cron_jobs.get_job(job["id"])
+            with patch("cron.scheduler._hermes_home", tmp_path), \
+                 patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
+                 patch("hermes_cli.env_loader.load_hermes_dotenv"), \
+                 patch("hermes_cli.env_loader.reset_secret_source_cache"), \
+                 patch(mcp_target, return_value=[]), \
+                 patch("hermes_cli.runtime_provider.resolve_runtime_provider", side_effect=missing_key), \
+                 patch("cron.delivery_queue.enqueue", side_effect=flaky_enqueue), \
+                 patch("cron.scheduler._deliver_result", side_effect=fake_deliver):
+                sched.run_one_job(dict(stored))
+                sched.drain_delivery_queue(adapters={}, loop=None)
+            if tick == 0:
+                assert deliveries == []
+                assert not cron_jobs.get_job(job["id"]).get("preflight_alerted"), (
+                    "enqueue failure must not commit preflight_alerted"
+                )
+            elif tick == 1:
+                assert len(deliveries) == 1, "run 2 must alert after run 1 enqueue failed"
+                assert cron_jobs.get_job(job["id"]).get("preflight_alerted") is True
+            else:
+                assert len(deliveries) == 1, "run 3 must stay silent once alerted"
 
 
+def test_default_job_locked_queue_during_settled_outcome_keeps_base_ordering(
+    monkeypatch, tmp_path, cron_owner,
+):
+    """HIGH 4: restoring base ordering in finish_completed_run (mark_job_run BEFORE
+    settled_outcome) means a locked queue after a successful enqueue on a default job still
+    books last_status='delivery_queued' and failure_streak=0, never 'error' / streak=1."""
+    import sqlite3
+
+    _point_stores(monkeypatch, tmp_path)
+    deliveries: list[tuple[str, bool]] = []
+    job = _make_job(id="h4-default-order", name="default order")
+
+    with cron_jobs.use_cron_store(tmp_path):
+        cron_jobs.save_jobs([job])
+        claimed = cron_jobs.claim_job_for_fire(job["id"], return_job=True)
+        assert isinstance(claimed, dict) and claimed.get("fire_claim")
+        with patch("cron.delivery_outcome.settled_outcome",
+                   side_effect=sqlite3.OperationalError("database is locked")):
+            _run_agent_tick_no_drain(job["id"], tmp_path, final_response="Report ok")
+
+        stored = cron_jobs.get_job(job["id"])
+        assert stored["last_status"] == "delivery_queued"
+        assert stored["failure_streak"] == 0
+        assert "failure_alert_state" not in stored
+        assert deliveries == []
 
 
+def test_dual_sqlite_enqueue_rejection_on_healthy_run_keeps_success_and_pending_recovery(
+    monkeypatch, tmp_path, cron_owner,
+):
+    """HIGH 5: if SQLite rejects BOTH recovery enqueue and primary enqueue on a healthy run,
+    the run must stay successful (last_status='delivery_failed', failure_streak=0), preserve
+    pending_recovery, and NOT suppress the next failure streak."""
+    import sqlite3
 
+    _point_stores(monkeypatch, tmp_path)
+    deliveries: list[tuple[str, bool]] = []
+    job = _make_job(
+        id="h5-dual-reject", name="dual reject",
+        deliver="slack:reports", failure_alert_after=2,
+    )
+
+    with cron_jobs.use_cron_store(tmp_path):
+        cron_jobs.save_jobs([job])
+        _run_agent_tick(job["id"], tmp_path, deliveries, error="ConnectTimeout: blip 1")
+        _run_agent_tick(job["id"], tmp_path, deliveries, error="ConnectTimeout: blip 2")
+        assert len(deliveries) == 1
+
+        # Healthy run while BOTH recovery and primary enqueue raise OperationalError.
+        with patch("cron.delivery_queue.enqueue",
+                   side_effect=sqlite3.OperationalError("database is locked")):
+            _run_agent_tick_no_drain(job["id"], tmp_path, final_response="Important report")
+
+        stored = cron_jobs.get_job(job["id"])
+        assert stored["failure_streak"] == 0, f"healthy run must reset streak, got {stored!r}"
+        assert stored["last_status"] == "delivery_failed"
+        state = stored.get("failure_alert_state") or {}
+        assert state.get("pending_recovery"), f"pending_recovery must be preserved: {stored!r}"
+        assert not state.get("alert_queued"), "cleared streak must not leave alert_queued=True"
+
+        # When the queue heals, drain delivers the pending recovery once.
+        def fake_deliver(jb, content, adapters=None, loop=None, *, for_failure=False):
+            deliveries.append((content, bool(for_failure)))
+
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
+             patch("cron.scheduler._deliver_result", side_effect=fake_deliver):
+            sched.drain_delivery_queue(adapters={}, loop=None)
+        assert len(deliveries) == 2
+        assert "working again" in deliveries[1][0].lower()
+
+        # Next failing streak of 2 must alert normally (not suppressed).
+        _run_agent_tick(job["id"], tmp_path, deliveries, error="ConnectTimeout: new blip 1")
+        _run_agent_tick(job["id"], tmp_path, deliveries, error="ConnectTimeout: new blip 2")
+        assert len(deliveries) == 3
+
+
+def test_config_backend_unavailable_contained_in_crash_handler(monkeypatch, tmp_path):
+    """MED 15: ConfigBackendUnavailable (a SystemExit) raised during load_config() inside
+    global_failure_alert_after() must not escape _run_one_job_body's crash handler."""
+    from cron.failure_alert_threshold import global_failure_alert_after
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+
+    _point_stores(monkeypatch, tmp_path)
+    job = _make_job(id="med15-cbu", name="cbu containment")
+
+    with cron_jobs.use_cron_store(tmp_path), \
+         patch("cron.scheduler._hermes_home", tmp_path), \
+         patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
+         patch("cron.scheduler.run_job", side_effect=ConfigBackendUnavailable("backend down")), \
+         patch("hermes_cli.config.load_config", side_effect=ConfigBackendUnavailable("backend down")), \
+         patch("hermes_cli.plugins.get_plugin_error_classification", return_value=None), \
+         patch("cron.scheduler._deliver_result", return_value=None):
+        cron_jobs.save_jobs([job])
+        assert global_failure_alert_after() == 1
+        result = sched.run_one_job(dict(job))
+
+        assert result is False
+        stored = cron_jobs.get_job(job["id"])
+        assert stored["last_status"] == "error"
+        assert stored["failure_streak"] == 1
+
+
+def test_external_worker_script_delivery_enqueue_then_send_failure_marks_alert_queued(
+    monkeypatch, tmp_path,
+):
+    """MED 16: an external-worker no_agent script whose failure alert is enqueued via
+    enqueue_and_wait and then fails delivery must still record alert_queued=True."""
+    _point_stores(monkeypatch, tmp_path)
+    job = _make_job(
+        id="med16-ext-script", name="ext script", no_agent=True, script="probe.sh",
+        failure_alert_after=2, failure_streak=1,
+        failure_alert_state={"streak_id": "s-ext", "scheduled_failures": 1, "alert_queued": False},
+    )
+    exec_id = "ext-script-exec-1"
+    job["execution_id"] = exec_id
+
+    def fake_enqueue_and_wait(eid, jb, content, *, for_failure=False, timeout=None):
+        delivery_queue.enqueue(eid, jb, content, for_failure=for_failure)
+        delivery_queue.drain(lambda *a: "adapter send failed")
+        return "adapter send failed"
+
+    with cron_jobs.use_cron_store(tmp_path), \
+         monkeypatch.context() as mp, \
+         patch("cron.scheduler._hermes_home", tmp_path), \
+         patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
+         patch("cron.scheduler.run_job", return_value=(False, "out", "", "Script exited with code 1")), \
+         patch("cron.delivery_queue.enqueue_and_wait", side_effect=fake_enqueue_and_wait):
+        mp.setenv("_HERMES_CRON_EXTERNAL_WORKER", exec_id)
+        cron_jobs.save_jobs([job])
+        sched.run_one_job(dict(job), adapters=None, loop=None)
+
+        stored = cron_jobs.get_job(job["id"])
+        assert stored["failure_streak"] == 2
+        assert (stored.get("failure_alert_state") or {}).get("alert_queued") is True
 
