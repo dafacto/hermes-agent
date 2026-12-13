@@ -75,12 +75,12 @@ def queued_delivery_identity(queued_job: Mapping[str, Any]) -> Iterator[None]:
     The queued send IS that fire's delivery, so platforms that admit a report only for its own job
     (``ctx.current_cron_execution()``) must see the fire, not the gateway's housekeeping thread.
     The identity comes from the execution ledger, never from the queued payload alone: a row whose
-    execution is absent or belongs to another job binds nothing, so identity-gated platforms fail
-    closed.
+    execution is absent, invalid, or belongs to another job clears any ambient identity so
+    identity-gated platforms fail closed.
     """
     token = None
-    execution_id = str(queued_job.get("execution_id") or "")
-    job_id = str(queued_job.get("id") or "")
+    execution_id = str(queued_job.get("execution_id") or "") if isinstance(queued_job, Mapping) else ""
+    job_id = str(queued_job.get("id") or "") if isinstance(queued_job, Mapping) else ""
     if execution_id and job_id:
         from cron.executions import get_execution
 
@@ -95,6 +95,8 @@ def queued_delivery_identity(queued_job: Mapping[str, Any]) -> Iterator[None]:
         else:
             logger.warning("Queued delivery %s: no matching execution for job %s; sending without cron "
                            "identity", execution_id, job_id)
+    if token is None:
+        token = _CURRENT.set(None)
     try:
         yield
     finally:

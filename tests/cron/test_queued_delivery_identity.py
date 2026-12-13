@@ -156,3 +156,69 @@ def test_identity_survives_a_replayed_delivery_after_the_worker_gave_up(home, mo
     assert ident is not None, "replayed queued send lost its cron identity"
     assert (ident.job_id, ident.execution_id) == ("job1", execution_id)
     assert delivery_queue.get_status(execution_id)["status"] == "delivered"
+
+
+@pytest.mark.parametrize("case", [
+    "missing_execution_id",
+    "missing_job_id",
+    "absent_ledger_row",
+    "mismatched_job_id",
+    "lookup_error",
+])
+def test_invalid_queue_row_clears_ambient_execution_identity(home, monkeypatch, case):
+    """When a queued row cannot be bound to a matching ledger execution, queued_delivery_identity
+    must clear any ambient execution identity inside the block and restore it on exit."""
+    import sqlite3
+    from cron import executions
+    from cron.execution_identity import (
+        _current_cron_execution_job,
+        enter_cron_execution,
+        exit_cron_execution,
+        queued_delivery_identity,
+    )
+
+    other_exec = _running_execution("other-job")
+    rows = {
+        "missing_execution_id": {"id": "job1", "name": "job1"},
+        "missing_job_id": {"execution_id": other_exec},
+        "absent_ledger_row": {"id": "job1", "execution_id": "missing-exec"},
+        "mismatched_job_id": {"id": "job1", "execution_id": other_exec},
+        "lookup_error": {"id": "job1", "execution_id": other_exec},
+    }
+    if case == "lookup_error":
+        monkeypatch.setattr(
+            executions,
+            "get_execution",
+            lambda _eid: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")),
+        )
+
+    token = enter_cron_execution({"id": "ambient-job", "name": "ambient"}, "ambient-exec", {"source": "builtin"})
+    try:
+        ambient = current_cron_execution()
+        assert ambient is not None and ambient.execution_id == "ambient-exec"
+        with queued_delivery_identity(rows[case]):
+            assert current_cron_execution() is None
+            assert _current_cron_execution_job() is None
+        assert current_cron_execution() == ambient
+    finally:
+        exit_cron_execution(token)
+    assert current_cron_execution() is None
+
+
+def test_drain_invalid_queue_row_under_ambient_identity_sends_without_identity(home, gateway_loop):
+    """Draining an invalid queue row while an ambient cron identity is active must send with no
+    identity rather than attributing the row to the ambient execution."""
+    from cron.execution_identity import enter_cron_execution, exit_cron_execution
+
+    _queue("other-job", "job1")
+    adapter = _IdentityProbeAdapter()
+
+    token = enter_cron_execution({"id": "ambient-job", "name": "ambient"}, "ambient-exec", {"source": "builtin"})
+    try:
+        _drain(adapter, gateway_loop)
+        assert current_cron_execution().execution_id == "ambient-exec"
+    finally:
+        exit_cron_execution(token)
+
+    ((_, ident),) = adapter.seen
+    assert ident is None
