@@ -157,17 +157,23 @@ CRON_SESSION_READ_ONLY_SURFACE = {'layer': 'gateway', 'code': 'cron_session_read
 
 # Run-side verdicts run_job stamps on the job dict for the firing scheduler's bookkeeping tail
 # (cron/quota_hold.py parks past a closed usage window; cron/unreachable_retry.py re-runs a
-# never-reached model or a turn the locked store stopped before any tool ran;
-# cron/failure_alert_threshold.py classifies immediate vs transient auth and prompt-scanner
-# blocks). They cross the authority boundary inside the cron result and its recovery receipt.
-RUN_JOB_FLAGS = (
-    '_model_unreachable',
-    '_session_storage_busy',
-    '_quota_hold_seconds',
-    '_prompt_injection_blocked',
-    '_auth_error_immediate',
-    '_auth_error_transient',
-)
+# never-reached model or a turn the locked store stopped before any tool ran). They cross the
+# authority boundary inside the cron result.
+RUN_JOB_FLAGS = ('_model_unreachable', '_session_storage_busy', '_quota_hold_seconds')
+# Extra alert-classification flags carried only for jobs opted into failure_alert_after > 1 so
+# default (N=1) canonical results and receipts stay byte-identical to base.
+_THRESHOLD_ALERT_FLAGS = ('_prompt_injection_blocked', '_auth_error_immediate', '_auth_error_transient')
+
+
+def _collect_run_job_flags(job):
+    flags = {key: job[key] for key in RUN_JOB_FLAGS if key in job}
+    if any(key in job for key in _THRESHOLD_ALERT_FLAGS):
+        from cron.failure_alert_threshold import resolve_failure_alert_after
+        if resolve_failure_alert_after(job) > 1:
+            for key in _THRESHOLD_ALERT_FLAGS:
+                if key in job:
+                    flags[key] = job[key]
+    return flags
 
 
 async def operation(authority, name, params, actor=None):
@@ -331,9 +337,10 @@ async def execute(authority, ref, row, policy):
             stop = _CombinedCancelEvent(CancelRequest(execution_id), cancel)
             result = await asyncio.to_thread(_run_identified, run_job, job, execution_id,
                                              extra_prompt=data['extra_prompt'], cancel_event=stop)
-        # run_job stamps run-side verdicts on ITS job copy (quota hold, unreachable model); the
-        # firing scheduler's bookkeeping reads them off its own dict, so they ride the result.
-        flags = {key: job[key] for key in RUN_JOB_FLAGS if key in job}
+            # run_job stamps run-side verdicts on ITS job copy (quota hold, unreachable model); the
+            # firing scheduler's bookkeeping reads them off its own dict, so they ride the result.
+            # Evaluated inside the owning profile scope so global cron.failure_alert_after matches.
+            flags = _collect_run_job_flags(job)
         authority.pending_results[row['admission_id']] = {
             'result': {'final_response': result[2], 'cron_result': list(result), 'cron_job_flags': flags,
                        'failed': not result[0], 'completed': result[0]}, 'usage': {}}

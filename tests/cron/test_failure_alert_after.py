@@ -1495,6 +1495,114 @@ def test_recovery_enqueue_error_persists_pending_recovery_and_retries_until_succ
         assert "failure_alert_state" not in cron_jobs.get_job(job["id"])
 
 
+# ── Review round 3: gate gateway flags on effective N > 1 (Codex r2 LOW) ───
+
+
+def test_default_gateway_result_and_receipt_omit_threshold_flags(monkeypatch, tmp_path):
+    """Default (N=1) jobs crossing gateway.session_cron.execute() must omit the three
+    threshold-alert flags so their canonical result and receipt match base byte-for-byte;
+    opted-in (N>1) jobs still export them."""
+    import asyncio
+    import json
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from gateway.session_contract import SessionRef
+    from gateway.session_cron import execute
+    from hermes_cli.auth_constants import AuthError
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
+
+    _point_stores(monkeypatch, tmp_path)
+    (tmp_path / "config.yaml").write_text(
+        "platforms:\n  slack:\n    enabled: true\n    token: xoxb-test\n"
+        "cron:\n  preflight: false\n"
+    )
+    mcp_target = (
+        "tools.mcp.discovery.discover_mcp_tools"
+        if importlib.util.find_spec("tools.mcp.discovery") is not None
+        else "tools.mcp.manager.discover_mcp_tools"
+    )
+
+    def _run_via_owner(job_dict, *, patch_ctx):
+        store = open_persistence(profile_scope(home=tmp_path))
+        identity = uuid4().hex
+        ref = SessionRef("test-profile", "cron-" + identity)
+        seed_session(store, ref.session_id, "cron")
+        authority = SimpleNamespace(
+            persistence=store,
+            sessions={ref.session_id: SimpleNamespace(source=SimpleNamespace(user_id="cron-owner"))},
+            pending_results={},
+        )
+        row = {
+            "admission_id": identity, "request_id": identity,
+            "principal_id": "cron-owner", "owner_epoch": 1, "generation": 1,
+            "payload": {"text": ""},
+        }
+        policy = SimpleNamespace(request_json=json.dumps({
+            "cron_job": job_dict, "extra_prompt": None, "request_id": identity,
+        }))
+
+        async def _go():
+            try:
+                await execute(authority, ref, row, policy)
+            except RuntimeError:
+                if identity not in authority.pending_results:
+                    raise
+            return authority.pending_results[identity]["result"]
+
+        try:
+            with patch_ctx:
+                return asyncio.run(_go())
+        finally:
+            store.close()
+
+    import contextlib
+
+    def _scanner_patches():
+        return contextlib.ExitStack()
+
+    # 1. Default N=1 job hitting scanner block -> cron_job_flags == {}.
+    default_scan = _make_job(id="gw-default-scan", name="default scan")
+    opted_scan = _make_job(id="gw-opted-scan", name="opted scan", failure_alert_after=3)
+    with _scanner_patches() as stack:
+        stack.enter_context(patch("cron.scheduler._hermes_home", tmp_path))
+        stack.enter_context(patch("hermes_cli.env_loader.load_hermes_dotenv"))
+        stack.enter_context(patch("hermes_cli.env_loader.reset_secret_source_cache"))
+        stack.enter_context(patch(
+            "cron.scheduler._build_job_prompt",
+            side_effect=sched.CronPromptInjectionBlocked("blocked"),
+        ))
+        res_default = _run_via_owner(default_scan, patch_ctx=contextlib.nullcontext())
+        res_opted = _run_via_owner(opted_scan, patch_ctx=contextlib.nullcontext())
+
+    assert res_default["cron_job_flags"] == {}
+    assert res_opted["cron_job_flags"] == {"_prompt_injection_blocked": True}
+
+    # 2. Default N=1 job hitting opaque AuthError -> cron_job_flags == {}.
+    opaque_exc = AuthError(
+        "Subject principal rejected.", provider="nous",
+        code="invalid_grant", relogin_required=False, retryable=False,
+    )
+    default_auth = _make_job(id="gw-default-auth", name="default auth")
+    opted_auth = _make_job(id="gw-opted-auth", name="opted auth", failure_alert_after=3)
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(patch("cron.scheduler._hermes_home", tmp_path))
+        stack.enter_context(patch("hermes_cli.env_loader.load_hermes_dotenv"))
+        stack.enter_context(patch("hermes_cli.env_loader.reset_secret_source_cache"))
+        stack.enter_context(patch(mcp_target, return_value=[]))
+        stack.enter_context(patch(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            side_effect=opaque_exc,
+        ))
+        res_default_auth = _run_via_owner(default_auth, patch_ctx=contextlib.nullcontext())
+        res_opted_auth = _run_via_owner(opted_auth, patch_ctx=contextlib.nullcontext())
+
+    assert res_default_auth["cron_job_flags"] == {}
+    assert res_opted_auth["cron_job_flags"] == {"_auth_error_immediate": True}
+
+
+
 
 
 
