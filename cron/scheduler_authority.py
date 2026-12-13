@@ -220,6 +220,8 @@ def reconcile_pending(*, allow_connect=True):
             success, output, answer, error = state['result']
             job = dict(state['job'], **(state.get('job_flags') or {}))
             job['execution_id'] = params['request_id']
+            if '_scheduled_instant' not in job and row is not None and row.get('scheduled_instant'):
+                job['_scheduled_instant'] = row['scheduled_instant']
             # The same result verdicts as the ordinary tail: an agent-declared [CRON_FAILURE] and a
             # blank answer are failures, whichever process books them.
             success, error, declared = _apply_agent_failure_marker(job, success, error, answer)

@@ -2371,7 +2371,7 @@ def _record_run_outcome(
     job: dict[str, Any], success: bool, error: Optional[str], delivery_error: Optional[str],
     status: Optional[str], now: str, *, ladder_rung: bool = False,
     failure_alert_queued: bool = False, execution_id: Optional[str] = None,
-    recovery_enqueued: bool = True,
+    recovery_enqueued: bool = True, is_extra_fire: bool = False,
 ) -> None:
     """Stamp one completed run onto *job*: status fields, failure streak, alert markers, claims."""
     job["last_run_at"] = now
@@ -2407,6 +2407,7 @@ def _record_run_outcome(
         job, success=success, cancelled=cancelled, ladder_rung=ladder_rung,
         prior_streak=prior_streak, failure_alert_queued=failure_alert_queued,
         execution_id=execution_id, recovery_enqueued=recovery_enqueued,
+        extra_fire=is_extra_fire,
     )
     job["last_delivery_error"] = jobs_error_text.sanitize_persisted_error(delivery_error)
     # Clear both claims: the run is over, so the job is claimable again.
@@ -2524,6 +2525,7 @@ def mark_job_run(
             job, success, error, delivery_error, status, now,
             ladder_rung=ladder_rung, failure_alert_queued=failure_alert_queued,
             execution_id=execution_id, recovery_enqueued=recovery_enqueued,
+            is_extra_fire=extra,
         )
         job.update(held)  # a run-now queued mid-run is its own fire, not this one
         if execution_id is not None:  # retire ids recovery can no longer replay; latest stays last

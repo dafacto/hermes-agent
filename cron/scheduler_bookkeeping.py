@@ -101,13 +101,8 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
         mark_kwargs["expected_fire_owner"] = fire_owner
     if d.blocked_config:
         mark_kwargs["status"] = "blocked_config"
-    if not d.success:
-        if d.failure_alert_queued:
-            from cron.failure_alert_threshold import resolve_failure_alert_after
-            if resolve_failure_alert_after(job) > 1:
-                mark_kwargs["failure_alert_queued"] = True
-    elif not d.recovery_enqueued:
-        mark_kwargs["recovery_enqueued"] = False
+    from cron.failure_alert_threshold import threshold_mark_kwargs
+    mark_kwargs.update(threshold_mark_kwargs(d, execution_id))
     # A run that removed its own record has nothing left to mark; the delivery above is its result.
     marked = scheduler.self_removal_delivery_allowed(job["id"]) or scheduler.mark_job_run(
         job["id"], d.success, d.error, **mark_kwargs)

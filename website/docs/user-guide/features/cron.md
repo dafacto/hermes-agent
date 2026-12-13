@@ -710,6 +710,7 @@ require operator action and will not self-heal on retry bypass
 `failure_alert_after` and alert on run 1:
 
 - `[blocked_config]` — preflight config/credential/skill/delivery validation failure
+- `unrunnable_auto_paused` — missing script on a `no_agent` job or empty job payload that auto-pauses the job on its first failure
 - `prompt_injection_blocked` — runtime prompt-injection scanner block
 - `auth` / `auth_permanent` — non-retryable `AuthError` exceptions, explicit HTTP 401 auth rejections (excluding relayed proxy/connect failures), or auth errors carrying a concrete credential/login hint (e.g. invalid/expired/revoked key or token, missing credentials, re-authenticate prompts). Transient `AuthError`s (retryable upstream 5xx, edge-firewall `upstream_blocked`, network/DNS OAuth refresh failures) and bare HTTP 403 / status-less `unauthorized` responses without a credential hint stay gated.
 - `billing` — HTTP 402, exhausted credits, or spend cap exceeded (agent jobs)
@@ -727,11 +728,18 @@ non-zero script exits.
 
 **How it interacts with other cron reliability controls:**
 
-- **Incident cooldown and reminders (`failure_repeat_alert_hours`):** Withheld
-  runs stay in state `detected` (`alerted_at` is unset). The Nth failure
-  delivers one alert and transitions the incident to `alerted`, starting the
-  `failure_repeat_alert_hours` cooldown. Further failures of the same signature
-  stay quiet until the cooldown expires.
+- **One transient alert per streak (`failure_repeat_alert_hours`):** Withheld
+  runs stay in state `detected` (`alerted_at` is unset). The Nth scheduled
+  failure queues one alert and transitions the incident to `alerted`. For
+  threshold-enabled jobs (`failure_alert_after > 1`), the transient alert gate
+  stays closed for the remainder of that failing streak until the job succeeds
+  (transient reminders do not resume after `failure_repeat_alert_hours`;
+  non-transient classes still alert immediately).
+- **Recovery retry during queue outages:** If queueing the recovery notice fails
+  temporarily, the job retains a single `pending_recovery` record and retries on
+  subsequent ticks until accepted. If the delivery queue remains unavailable
+  across multiple consecutive recovered streaks, only the latest recovered
+  streak's pending recovery is kept.
 - **Incident acknowledge (`hermes cron incidents ack <id>`):** Acknowledging a
   `detected` or `alerted` incident closes it and keeps that error signature
   silent even once `failure_streak` reaches `N`.
@@ -739,11 +747,12 @@ non-zero script exits.
   `failure_streak`. Withheld runs send no nudge; when the Nth run alerts and
   `failure_streak >= failure_nudge_threshold`, the delivered alert carries the
   review nudge.
-- **Automatic unreachable re-runs (`retry_unreachable`):** `failure_alert_after`
-  counts **scheduled runs only**, not `retry_unreachable` automatic re-runs — so
-  a single unreachable episode (one scheduled fire plus its 5m/15m/30m ladder
-  re-runs) counts as `1` toward `N`, while `failure_streak` keeps its existing
-  meaning for the review nudge. While a re-run rung is pending,
+- **Automatic unreachable re-runs (`retry_unreachable`) and manual runs:**
+  `failure_alert_after` counts **scheduled runs only**, excluding
+  `retry_unreachable` automatic re-runs and manual extra fires (`hermes cron run`)
+  — so a single unreachable episode (one scheduled fire plus its 5m/15m/30m
+  ladder re-runs) counts as `1` toward `N`, while `failure_streak` keeps its
+  existing meaning for the review nudge. While a re-run rung is pending,
   `retry_unreachable` suppresses the interim notice even if the scheduled count
   has already reached `N`; once the retry ladder is exhausted (or ineligible, as
   for script and monitor jobs), `failure_alert_after` still withholds until `N`

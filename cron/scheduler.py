@@ -406,7 +406,8 @@ def _mark_incident_alerted(incident_id: Optional[str]) -> None:
 
 def _failure_alert_mark_kwarg(job: dict, delivery_outcome: Optional[str]) -> dict:
     """``{"failure_alert_queued": True}`` when an opted-in crash failure alert was handed off."""
-    if delivery_outcome not in ("queued", "delivered"):
+    enqueued_by_worker = bool(job.pop("_failure_alert_enqueued", False))
+    if not enqueued_by_worker and delivery_outcome not in ("queued", "delivered"):
         return {}
     from cron.failure_alert_threshold import resolve_failure_alert_after
 
@@ -2775,6 +2776,7 @@ def run_one_job(
                     **({"expected_fire_owner": owner} if owner else {}),
                     # A ladder re-run's occurrence already counted toward repeat.
                     **({"ladder_rung": True} if is_retry_run(job) else {}),
+                    **_failure_alert_mark_kwarg(job, delivery_outcome),
                 )
             finally:
                 finish_execution(

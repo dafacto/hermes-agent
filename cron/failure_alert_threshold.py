@@ -80,6 +80,10 @@ IMMEDIATE_ALERT_AUTH_PATTERNS: tuple[str, ...] = (
     "incorrect api key provided",
     "api key not valid",
     "api_key_invalid",
+    "api key expired",
+    "expired api key",
+    "api key revoked",
+    "revoked api key",
     "token expired",
     "token revoked",
     "invalid token",
@@ -97,6 +101,10 @@ _TRANSIENT_AUTH_ERROR_CODES: frozenset[str] = frozenset({
 })
 
 _STALL_TIMEOUT_RE = re.compile(r"idle for \d+s\s*\(limit \d+s\)")
+_EXPLICIT_HTTP_401_RE = re.compile(
+    r"\bhttp(?:/\d+(?:\.\d+)?)?\s+(?:error\s+)?401\b|\b(?:status|code|error\s+code)[:\s]+401\b",
+    re.IGNORECASE,
+)
 
 # Warn once per distinct corrupt persisted value (mirrors cron/jobs_time.py).
 _warned: set[str] = set()
@@ -247,11 +255,17 @@ def immediate_failure_class(
     text = str(error or "").strip()
     if not text or agent_declared:
         return None
+    from cron.jobs import EMPTY_PAYLOAD_ERROR
+    from cron.jobs_invariants import NO_AGENT_WITHOUT_SCRIPT_ERROR
+
+    if text in (NO_AGENT_WITHOUT_SCRIPT_ERROR, EMPTY_PAYLOAD_ERROR):
+        return "unrunnable_auto_paused"
     lower = text.lower()
     # Deterministic scheduler/script timeout shapes precede keyword/classifier
     # inspection so a script path naming "auth" cannot misclassify a timeout.
     if lower.startswith("script timed out") or _STALL_TIMEOUT_RE.search(lower):
         return None
+    from agent.error_classifier import _is_connect_flavored_refusal
     from cron.scheduler_failure_copy import (
         _HTTP_STATUS_IN_TEXT,
         classify_cron_failure_reason,
@@ -260,12 +274,15 @@ def immediate_failure_class(
     has_cred_hint = any(p in lower for p in IMMEDIATE_ALERT_AUTH_PATTERNS)
     reason = classify_cron_failure_reason(text)
     if reason == "auth":
-        # Explicit HTTP 401 classified as auth (proxy/connect 401s are already routed
-        # to "timeout" by classify_api_error) alerts immediately; bare HTTP 403 /
-        # status-less "unauthorized" stay gated unless a concrete credential hint is present.
-        status_match = _HTTP_STATUS_IN_TEXT.search(text)
-        if status_match is not None and int(status_match.group(1)) == 401:
-            return "auth"
+        # Explicit HTTP 401 auth rejections (excluding connect/proxy refusals) alert
+        # immediately; bare HTTP 403 / status-less "unauthorized" stay gated unless a
+        # concrete credential hint is present.
+        if not _is_connect_flavored_refusal(lower):
+            status_match = _HTTP_STATUS_IN_TEXT.search(text)
+            if (status_match is not None and int(status_match.group(1)) == 401) or (
+                _EXPLICIT_HTTP_401_RE.search(text) is not None
+            ):
+                return "auth"
         return "auth" if has_cred_hint else None
     if job.get("no_agent"):
         if reason == "auth_permanent":
@@ -379,9 +396,46 @@ def should_mark_queued_incident_alerted(queued_job: dict[str, Any]) -> bool:
     return True
 
 
+def execution_failure_alert_was_queued(execution_id: Optional[str]) -> bool:
+    """True when *execution_id* already has a non-suppressed row in ``delivery_queue``.
+
+    Used during receipt replay when a crash happened after failure enqueue+drain and before
+    ``mark_job_run`` (so incident cooldown now suppresses re-delivery, yet the alert WAS queued).
+    """
+    if not execution_id:
+        return False
+    try:
+        from cron.delivery_queue import _path, get_status
+
+        if not _path().exists():
+            return False
+        row = get_status(execution_id)
+        return bool(row and row.get("status") != "suppressed")
+    except Exception:
+        logger.debug("Could not inspect delivery_queue for %s", execution_id, exc_info=True)
+        return False
+
+
+def threshold_mark_kwargs(d: Any, execution_id: Optional[str]) -> dict[str, Any]:
+    """Keyword arguments to merge into ``mark_job_run`` for ``failure_alert_after`` state.
+
+    Default (N=1) jobs return ``{}`` unless ``recovery_enqueued`` is False.
+    """
+    if d.success:
+        return {"recovery_enqueued": False} if not d.recovery_enqueued else {}
+    if resolve_failure_alert_after(d.job) <= 1:
+        return {}
+    if d.failure_alert_queued:
+        return {"failure_alert_queued": True}
+    if d.incident_acked and execution_failure_alert_was_queued(execution_id):
+        return {"failure_alert_queued": True}
+    return {}
+
+
 def scheduled_failure_count(job: dict[str, Any]) -> int:
     """Consecutive failed scheduled runs including this run (excluding ``retry_unreachable``
-    re-runs). Falls back to ``failure_streak`` when ``failure_alert_state`` is absent."""
+    re-runs and manual extra fires). Falls back to ``failure_streak`` when state is absent."""
+    from cron import extra_fire
     from cron.unreachable_retry import is_retry_run
 
     state = _get_state(job)
@@ -389,7 +443,7 @@ def scheduled_failure_count(job: dict[str, Any]) -> int:
         base = int(state.get("scheduled_failures") or 0)
     else:
         base = int(job.get("failure_streak") or 0)
-    return base if is_retry_run(job) else base + 1
+    return base if (is_retry_run(job) or extra_fire.is_extra(job)) else base + 1
 
 
 def update_threshold_streak_on_run(
@@ -402,6 +456,7 @@ def update_threshold_streak_on_run(
     failure_alert_queued: bool = False,
     execution_id: Optional[str] = None,
     recovery_enqueued: bool = True,
+    extra_fire: bool = False,
 ) -> None:
     """Advance or clear ``failure_alert_state`` atomically inside ``mark_job_run``.
 
@@ -417,7 +472,7 @@ def update_threshold_streak_on_run(
         if not recovery_enqueued and prior_streak > 0 and was_queued and active_sid:
             state["pending_recovery"] = {
                 "streak_id": str(active_sid),
-                "prior_failures": max(1, int(sched_fails or prior_streak or 1)),
+                "prior_failures": _safe_prior_failures(sched_fails or prior_streak),
             }
         _store_state(job, state)
         return
@@ -437,7 +492,7 @@ def update_threshold_streak_on_run(
         base = int(state["scheduled_failures"]) if "scheduled_failures" in state else prior_streak
         was_queued = bool(state.get("alert_queued"))
     state["streak_id"] = str(sid)
-    state["scheduled_failures"] = base if ladder_rung else base + 1
+    state["scheduled_failures"] = base if (ladder_rung or extra_fire) else base + 1
     state["alert_queued"] = bool(was_queued or failure_alert_queued)
     _store_state(job, state)
 
