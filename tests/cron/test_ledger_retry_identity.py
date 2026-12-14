@@ -66,6 +66,12 @@ def _runner(adapter, *, running=True):
 
     runner = object.__new__(GatewayRunner)
     runner._running = running
+    runner.adapters = {Platform.TELEGRAM: adapter}
+
+    def authorization_adapter(platform, profile=None):
+        if profile is not None and hasattr(runner, "_profile_adapters"):
+            return runner._profile_adapters.get(profile, {}).get(platform)
+        return runner.adapters.get(platform)
 
     async def obligation_adapter(row):
         return adapter
@@ -73,6 +79,7 @@ def _runner(adapter, *, running=True):
     async def clear_resume_pending(claimed, require_success=True):
         return claimed
 
+    runner._authorization_adapter = authorization_adapter
     runner._obligation_adapter = obligation_adapter
     runner._clear_resume_pending_for_claimed_obligations = clear_resume_pending
     adapter.gateway_runner = runner
