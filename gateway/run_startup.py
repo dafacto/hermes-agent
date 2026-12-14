@@ -504,9 +504,9 @@ class GatewayStartupMixin:
         with none bound, whichever task drains it (flood worker, reconnect, boot): a cron identity in
         the caller's context belongs to some other fire."""
         with without_cron_execution():
-            return await self._send_claimed_obligations(claimed)
+            return await self._send_claimed_obligations(claimed, relay_adapter=relay_adapter)
 
-    async def _send_claimed_obligations(self, claimed: list) -> int:
+    async def _send_claimed_obligations(self, claimed: list, *, relay_adapter=None) -> int:
         # No early return on an empty claim: the boot sweep may have ADOPTED flood-refused rows that are
         # not due yet, and those still need their timer armed below.
         try:
