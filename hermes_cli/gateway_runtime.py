@@ -7,6 +7,7 @@ import ipaddress
 import math
 import os
 from pathlib import Path
+import time
 from typing import TYPE_CHECKING, Callable, Literal
 from urllib.parse import urlsplit
 
@@ -272,7 +273,16 @@ def _refused_owner_verdict(exc: PermissionError) -> GatewayDiscovery | None:
     return None
 
 
-def _served_by_multiplexer(home: Path, *, timeout: float) -> GatewayDiscovery | None:
+def _remaining_for_deadline(timeout: float, deadline: float | None) -> float | None:
+    """Remaining budget in seconds before ``deadline``, capped at ``timeout``, or None once expired."""
+    if deadline is None:
+        return timeout
+    left = deadline - time.monotonic()
+    return min(timeout, left) if left > 0 else None
+
+
+def _served_by_multiplexer(home: Path, *, timeout: float,
+                           deadline: float | None = None) -> GatewayDiscovery | None:
     """A served secondary has no socket of its own: the default multiplexer's control socket
     answers for it, and its ``identify`` lists the home under ``served_profiles``. Only the
     multiplexer's live descriptor proves service; a held ``gateway.lock`` alone does not."""
@@ -281,8 +291,11 @@ def _served_by_multiplexer(home: Path, *, timeout: float) -> GatewayDiscovery | 
     root = multiplexer_root_for(home)
     if root is None:
         return None
+    query_timeout = _remaining_for_deadline(timeout, deadline)
+    if query_timeout is None:
+        return GatewayDiscovery("inaccessible", reason_code="control_timeout")
     try:
-        payload = query_identify(root, timeout=timeout)
+        payload = query_identify(root, timeout=query_timeout)
     except PermissionError as exc:
         # The multiplexer's pipe proved the boundary: name it for the secondary too (#140706), unless
         # the boot policy never serves this home (a standalone secondary starts its own gateway). Any
@@ -294,7 +307,11 @@ def _served_by_multiplexer(home: Path, *, timeout: float) -> GatewayDiscovery | 
         if host_serves_named_profile(root, home) is False:
             return None
         return named
-    except (FileNotFoundError, ConnectionRefusedError, TimeoutError, DiscoveryError,
+    except TimeoutError:
+        if deadline is not None and time.monotonic() >= deadline:
+            return GatewayDiscovery("inaccessible", reason_code="control_timeout")
+        return None
+    except (FileNotFoundError, ConnectionRefusedError, DiscoveryError,
             OSError, ValueError, TypeError):
         return None
     result = _endpoint(payload, home, control_home=root)
@@ -364,29 +381,43 @@ def _missing_owner_verdict(home: Path, *, repair: bool | None = None) -> Gateway
     return GatewayDiscovery(state)
 
 
-def discover_gateway_endpoint(profile_home: str | Path, *, timeout: float = 2.0) -> GatewayDiscovery:
+def discover_gateway_endpoint(profile_home: str | Path, *, timeout: float = 2.0,
+                              deadline: float | None = None) -> GatewayDiscovery:
     """``_discover_gateway_endpoint`` under the request's ``lock_decision`` for *profile_home*."""
     with lock_decision(profile_home) as repair:
-        return _discover_gateway_endpoint(profile_home, timeout=timeout, repair=repair)
+        return _discover_gateway_endpoint(profile_home, timeout=timeout, repair=repair, deadline=deadline)
 
 
-def _discover_gateway_endpoint(profile_home: str | Path, *, timeout: float, repair: bool) -> GatewayDiscovery:
+def _discover_gateway_endpoint(profile_home: str | Path, *, timeout: float, repair: bool,
+                               deadline: float | None = None) -> GatewayDiscovery:
     """Read live control identity, preserving uncertainty instead of spawning.
 
     A named profile served by the default multiplexer resolves to the multiplexer's endpoint
     with ``profile_id`` = the profile's own home, so clients attach to it with that identity.
+    With ``deadline`` (monotonic), both the direct probe and the multiplexer fallback stay
+    within the remaining absolute budget.
     """
     from hermes_cli.gateway_runtime_discovery import DiscoveryError, query_identify
 
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be finite and positive")
+    if _remaining_for_deadline(timeout, deadline) is None:
+        return GatewayDiscovery("inaccessible", reason_code="control_timeout")
     home = _overlay_owner_home(Path(_canonical_home(profile_home)), repair=repair)
+    direct_timeout = _remaining_for_deadline(timeout, deadline)
+    if direct_timeout is None:
+        return GatewayDiscovery("inaccessible", reason_code="control_timeout")
     try:
-        return _endpoint(query_identify(home, timeout=timeout), home)
+        return _endpoint(query_identify(home, timeout=direct_timeout), home)
     except (FileNotFoundError, ConnectionRefusedError):
-        served = _served_by_multiplexer(home, timeout=timeout)
+        fallback_timeout = _remaining_for_deadline(timeout, deadline)
+        if fallback_timeout is None:
+            return GatewayDiscovery("inaccessible", reason_code="control_timeout")
+        served = _served_by_multiplexer(home, timeout=fallback_timeout, deadline=deadline)
         if served is not None:
             return served
+        if deadline is not None and time.monotonic() >= deadline:
+            return GatewayDiscovery("inaccessible", reason_code="control_timeout")
         return _missing_owner_verdict(home, repair=repair)
     except TimeoutError:
         return GatewayDiscovery("inaccessible", reason_code="control_timeout")
@@ -411,7 +442,6 @@ def _update_fenced(homes) -> bool:
     (``update_lock.read_live_update``) and the next update remove a dead marker. A marker that
     exists but cannot be read is unjudgeable and fences.
     """
-    import time
     from hermes_cli import update_lock
 
     for fence_home in homes:
@@ -545,7 +575,6 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None, 
     that a full-gateway caller (``idle_exit`` and ``sessions_only`` both False: Desktop, ``hermes webapp``)
     replaces a ready sessions-only owner once, then starts the full gateway like an absent one.
     """
-    import time
     from hermes_cli.gateway_runtime_service import (
         RuntimeStartError, discover_existing_gateway_service, remaining,
         start_existing_gateway_service,
