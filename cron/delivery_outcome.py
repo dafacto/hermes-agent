@@ -195,6 +195,8 @@ def record_delivery_result(
                 return  # A queue hand-off is not a recovery while parked or refused.
             resolve_delivery_incidents(job["id"])
             return
+        if execution_id:
+            job = dict(job, execution_id=execution_id)
         lane, built = _notice_lane(job)
         incident_id = _due_delivery_incident(job, has_lane=lane is not None)
         if incident_id is None or lane is None:

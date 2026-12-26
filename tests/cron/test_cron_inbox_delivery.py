@@ -94,3 +94,44 @@ def test_a_fire_without_a_run_session_reaches_its_creating_chat(monkeypatch):
 
     monkeypatch.setattr(inbox, "_run_session", lambda store, job: "local-run-1")
     assert [t["platform"] for t in _resolve_delivery_targets(job, for_failure=True)] == ["inbox"]
+
+
+@pytest.mark.asyncio
+async def test_parked_bot_chat_failure_notice_files_into_real_inbox_lane(tmp_path, monkeypatch):
+    """``bot_chat_legacy._settle_parked`` passes ``get_job()``'s definition (no ``execution_id``)
+    to ``record_delivery_result``; the queued failure notice must carry the parked run's execution
+    id so draining it through a real Inbox lane files the run session instead of failing with
+    ``inbox: this run has no session to file``."""
+    from cron import bot_chat_legacy, delivery_queue, inbox, jobs, scheduler
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fakes.cron_owner import admit_fire, cron_owner
+
+    owner = cron_owner(tmp_path, monkeypatch)
+    job = jobs.create_job(prompt="Check status", schedule="every 1h", name="Inbox probe",
+                          deliver="bot-chat", failure_deliver="inbox")
+    assert "execution_id" not in jobs.get_job(job["id"])
+    run_session_id, execution_id = await admit_fire(owner, job["id"])
+
+    bot_chat_legacy._settle_parked(
+        {"status": "failed", "error": "Bot Chat delivery refused: session_missing", "for_failure": False},
+        {"id": job["id"], "name": job["name"], "execution_id": execution_id},
+    )
+
+    notice_id = f"{execution_id}:delivery-failure"
+    queued = delivery_queue.get_status(notice_id)
+    assert queued is not None and queued["status"] == "pending"
+
+    assert scheduler.drain_delivery_queue({}, None) == 1
+    settled = delivery_queue.get_status(notice_id)
+    assert settled["status"] == "delivered", settled
+    assert settled["error"] is None
+
+    store = open_persistence(profile_scope())
+    try:
+        session = store.sessions.get(run_session_id)
+    finally:
+        store.close()
+    assert session is not None
+    marker = (session.model_config or {}).get(inbox.INBOX_MARKER)
+    assert isinstance(marker, dict) and marker["job_id"] == job["id"]
+    assert "session_missing" in marker["preview"]
