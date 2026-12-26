@@ -135,7 +135,9 @@ def _queue_for_live_reconnect(t: _TargetDelivery, content: str, media_files: lis
         if not retryable_live_rejection or not ledger_enabled():
             return False
         session_key = f"cron:{t.platform_name}:{t.chat_id}" + (f":{t.thread_id}" if t.thread_id else "")
-        obligation_id = compute_obligation_id(session_key, f"job:{t.job.get('id', '?')}", content)
+        execution_id = t.job.get("execution_id")
+        message_ref = f"job:{t.job.get('id', '?')}" + (f":exec:{execution_id}" if execution_id else "")
+        obligation_id = compute_obligation_id(session_key, message_ref, content)
         record_obligation(
             obligation_id=obligation_id, session_key=session_key, platform=t.platform_name,
             chat_id=str(t.chat_id), thread_id=t.thread_id, content=content,

@@ -197,3 +197,57 @@ def test_queueing_arms_the_flood_drain_timer(monkeypatch, gateway_loop):
     # Flush the gateway loop so the call_soon_threadsafe-marshaled arming callback has run.
     asyncio.run_coroutine_threadsafe(asyncio.sleep(0), gateway_loop).result(timeout=5)
     assert armed == [("telegram", "primary")]
+
+
+@pytest.mark.asyncio
+async def test_two_executions_with_identical_text_create_two_rows_and_both_deliver(monkeypatch, gateway_loop):
+    """Two distinct executions of one job producing identical text during an outage must keep
+    distinct obligation IDs so INSERT OR REPLACE never drops the first execution's row."""
+    from gateway.run import GatewayRunner
+
+    for execution_id in ("exec-1", "exec-2"):
+        t = _target(gateway_loop)
+        t.job = {"id": "job-1", "execution_id": execution_id}
+        _run_lanes(t, gateway_loop, monkeypatch, standalone_outcome=(None, "definitive failure"))
+
+    claimed = dl.sweep_failed_for_runtime("telegram", now=time.time() + 120, profile="primary")
+    assert len(claimed) == 2
+    assert len({row["obligation_id"] for row in claimed}) == 2
+    assert [row["content"] for row in claimed] == ["the report", "the report"]
+
+    delivered = []
+
+    class _Adapter:
+        async def send(self, chat_id, content, metadata=None):
+            delivered.append((chat_id, content, metadata))
+            return SendResult(success=True, message_id=str(len(delivered)))
+
+    adapter = _Adapter()
+    runner = object.__new__(GatewayRunner)
+    runner._running = True
+    runner.adapters = {Platform.TELEGRAM: adapter}
+    runner._profile_adapters = {"primary": {Platform.TELEGRAM: adapter}}
+    runner._authorization_adapter = lambda platform, profile=None: adapter
+    runner._arm_flood_timers_for_waiting_rows = lambda: asyncio.sleep(0)
+
+    assert await runner._redeliver_claimed_obligations(claimed) == 2
+    assert len(delivered) == 2
+
+
+def test_requeueing_same_execution_keeps_one_row_and_missing_execution_id_keeps_legacy_id(monkeypatch, gateway_loop):
+    """Re-queuing the same execution with identical text is idempotent (one row), while a job with
+    no execution_id preserves the legacy ``job:<id>`` obligation id."""
+    for _ in range(2):
+        t = _target(gateway_loop)
+        t.job = {"id": "job-1", "execution_id": "exec-same"}
+        _run_lanes(t, gateway_loop, monkeypatch, standalone_outcome=(None, "definitive failure"))
+
+    claimed = dl.sweep_failed_for_runtime("telegram", now=time.time() + 120, profile="primary")
+    assert len(claimed) == 1
+
+    t_legacy = _target(gateway_loop)
+    t_legacy.job = {"id": "job-legacy"}
+    _run_lanes(t_legacy, gateway_loop, monkeypatch, standalone_outcome=(None, "definitive failure"))
+    legacy_claimed = dl.sweep_failed_for_runtime("telegram", now=time.time() + 120, profile="primary")
+    expected = dl.compute_obligation_id("cron:telegram:-100:42", "job:job-legacy", "the report")
+    assert [row["obligation_id"] for row in legacy_claimed] == [expected]
