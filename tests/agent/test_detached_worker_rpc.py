@@ -5,6 +5,7 @@ import json
 import os
 import queue
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -12,9 +13,15 @@ import pytest
 import agent.managed_worker as worker_module
 import agent.runtime_session_store as store_module
 from agent.managed_worker import _adopt_worker
-from agent.managed_worker_detach.channel import DetachedRPC
+from agent.managed_worker_detach.channel import DetachableChannel, DetachedRPC
 from agent.runtime_session_store import (
-    WorkerOwnerUnavailable, WorkerPersistenceError, WorkerReceiptTimeout, WorkerRPC, _OwnerLink,
+    WorkerCallDeadline,
+    WorkerOwnerStarting,
+    WorkerOwnerUnavailable,
+    WorkerPersistenceError,
+    WorkerReceiptTimeout,
+    WorkerRPC,
+    _OwnerLink,
 )
 
 
@@ -190,3 +197,160 @@ def test_a_detachable_worker_reads_its_controls_while_it_adopts(tmp_path, monkey
         for reader in [t for t in threading.enumerate() if t.name == 'managed-controls']:
             reader.join(timeout=10)
     assert reading == [True] and stores == [2]
+
+
+def _persist_params(epoch=7):
+    return dict(
+        execution_id='fixture',
+        epoch=epoch,
+        generation=3,
+        sequence=4,
+        operation='transcript.append',
+        payload={'messages': [{'role': 'assistant', 'content': 'fixture'}]},
+    )
+
+
+def test_detached_call_by_remembers_lost_receipt_when_deadline_expires_after_reattach():
+    """3a: a lost receipt followed by successor reattach and deadline expiry before resend must
+    still raise the lost-outcome exception, never downgrade it to retryable WorkerCallDeadline."""
+    calls = []
+    channel = SimpleNamespace(lock=threading.RLock(), epoch=8, attachments=1, orphaned=False, reattached_at=None)
+    deadline_box = []
+
+    def await_reattach(seen, *, deadline=None):
+        channel.attachments, channel.epoch = 2, 9
+        channel.reattached_at = time.monotonic()
+        # Simulate the successor attaching right as the caller's deadline passes.
+        wait = (deadline_box[0] - time.monotonic()) + 0.01
+        if wait > 0:
+            time.sleep(wait)  # health: allow HX013 -- advance real clock past deadline
+        return True
+
+    channel.await_reattach = await_reattach
+
+    class StubRPC:
+        owner_attachment = None
+
+        def call_by(self, deadline, method, /, **params):
+            calls.append(params['epoch'])
+            raise WorkerReceiptTimeout('worker_receipt_timeout')
+
+    detached = DetachedRPC(StubRPC(), channel)
+    deadline_box.append(time.monotonic() + 0.05)
+    with pytest.raises(WorkerReceiptTimeout, match='worker_receipt_timeout'):
+        detached.call_by(deadline_box[0], 'worker.persist', **_persist_params())
+    assert calls == [8]
+
+
+@pytest.mark.parametrize('prior_loss', [False, True])
+def test_detached_call_by_starting_owner_at_deadline_respects_prior_send(prior_loss):
+    """3b: a reattached owner still starting at the deadline raises retryable WorkerCallDeadline
+    when nothing was ever sent, but keeps the earlier lost receipt when something may have been."""
+    now = time.monotonic()
+    channel = SimpleNamespace(
+        lock=threading.RLock(),
+        epoch=8,
+        attachments=1,
+        orphaned=False,
+        reattached_at=None if prior_loss else now,
+    )
+    attempts = []
+
+    def await_reattach(seen, *, deadline=None):
+        if prior_loss and seen == 1:
+            channel.attachments, channel.epoch = 2, 9
+            channel.reattached_at = time.monotonic()
+            return True
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left > 0:
+                time.sleep(left)  # health: allow HX013 -- wait to caller deadline
+        return False
+
+    channel.await_reattach = await_reattach
+
+    class StubRPC:
+        owner_attachment = None
+
+        def call_by(self, deadline, method, /, **params):
+            attempts.append(params['epoch'])
+            if prior_loss and len(attempts) == 1:
+                raise WorkerReceiptTimeout('worker_receipt_timeout')
+            raise WorkerOwnerStarting('owner_unavailable')
+
+    detached = DetachedRPC(StubRPC(), channel)
+    deadline = time.monotonic() + 0.08
+    expected = WorkerReceiptTimeout if prior_loss else WorkerCallDeadline
+    with pytest.raises(expected):
+        detached.call_by(deadline, 'worker.persist', **_persist_params())
+    assert attempts[0] == 8
+    if prior_loss:
+        assert 9 in attempts
+
+
+def test_detached_call_by_respects_deadline_waiting_for_attachment_lock(tmp_path):
+    """3c: waiting on channel.lock (in call_by or owner_attachment) must stop at the deadline."""
+    channel = DetachableChannel(open(os.devnull, 'wb'), str(tmp_path / 'w.sock'), {})
+    try:
+        # Case 1: channel.lock held when DetachedRPC.call_by starts.
+        sent = []
+
+        class StubRPC:
+            owner_attachment = None
+
+            def call_by(self, deadline, method, /, **params):
+                sent.append(params)
+                return {'ok': True}
+
+        detached = DetachedRPC(StubRPC(), channel)
+        held, release = threading.Event(), threading.Event()
+
+        def hold_lock():
+            with channel.lock:
+                held.set()
+                release.wait(0.6)
+
+        holder = threading.Thread(target=hold_lock)
+        holder.start()
+        assert held.wait(5)
+        try:
+            started = time.monotonic()
+            with pytest.raises(WorkerCallDeadline, match='worker_call_deadline'):
+                detached.call_by(started + 0.1, 'worker.persist', **_persist_params())
+            elapsed = time.monotonic() - started
+        finally:
+            release.set()
+            holder.join(5)
+        assert elapsed < 0.35, f'call_by blocked on attachment lock for {elapsed:.3f}s'
+        assert sent == []
+
+        # Case 2: channel.lock acquired after call_by's snapshot, before WorkerRPC reads owner_attachment.
+        rpc = WorkerRPC(tmp_path)
+        detached_rpc = DetachedRPC(rpc, channel)
+        held2, release2 = threading.Event(), threading.Event()
+
+        def hold_lock_for_attachment():
+            with channel.lock:
+                held2.set()
+                release2.wait(0.6)
+
+        orig_connect_by = rpc._connect_by
+
+        def lock_then_connect(deadline):
+            t = threading.Thread(target=hold_lock_for_attachment)
+            t.start()
+            assert held2.wait(5)
+            try:
+                return orig_connect_by(deadline)
+            finally:
+                release2.set()
+                t.join(5)
+
+        rpc._connect_by = lock_then_connect
+        started2 = time.monotonic()
+        with pytest.raises(WorkerCallDeadline, match='worker_call_deadline'):
+            detached_rpc.call_by(started2 + 0.1, 'worker.persist', **_persist_params())
+        elapsed2 = time.monotonic() - started2
+        assert elapsed2 < 0.35, f'owner_attachment blocked on attachment lock for {elapsed2:.3f}s'
+    finally:
+        channel.stream.close()

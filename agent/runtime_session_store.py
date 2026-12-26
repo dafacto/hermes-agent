@@ -302,10 +302,20 @@ class WorkerRPC:
         self.request_id = 0
         self.owner_attachment = None  # optional control-channel snapshot, bound before the first call
 
+    def _read_owner_attachment(self, deadline=None):
+        if self.owner_attachment is None:
+            return None
+        if deadline is None:
+            return self.owner_attachment()
+        try:
+            return self.owner_attachment(deadline)
+        except TypeError:
+            return self.owner_attachment()
+
     def _connection(self, deadline=None):
         # Under the RPC lock: compare and stamp the link before sending. Snapshot before dialing,
         # so an attachment arriving during the dial cannot relabel an old socket as the new one.
-        attachment = self.owner_attachment() if self.owner_attachment is not None else None
+        attachment = self._read_owner_attachment(deadline)
         if self.link is not None:
             if self.link.reader.is_alive() and self.link.attachment == attachment:
                 return self.link
@@ -430,7 +440,7 @@ class WorkerRPC:
             message = json.dumps({'jsonrpc': '2.0', 'id': request_id, 'method': method, 'params': params})
             def send(link):
                 if _attachment is not None and (link.attachment != _attachment
-                        or self.owner_attachment is None or self.owner_attachment() != _attachment):
+                        or self.owner_attachment is None or self._read_owner_attachment(deadline) != _attachment):
                     raise WorkerOwnerChanged('owner_changed_before_send')
                 if deadline is None:
                     link.send(request_id, message)
@@ -455,7 +465,7 @@ class WorkerRPC:
                 patience = _worker_rpc_patience_s()
                 wait = patience if deadline is None else max(0.0, min(patience, deadline - time.monotonic()))
                 response = link.receive(wait)
-            except (WorkerOwnerChanged, WorkerOwnerUnreachable):
+            except (WorkerOwnerChanged, WorkerOwnerUnreachable, WorkerCallDeadline):
                 raise  # No request was sent; a link stamped with a stale attachment is replaced by the next dial.
             except BaseException:
                 # Outcome unknown once sent: surface the error and never resend here; the next call
