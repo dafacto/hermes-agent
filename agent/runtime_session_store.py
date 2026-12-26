@@ -795,7 +795,9 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                         flight_end = started + self._flight_budget_s(entry)
                         if deadline is not None:
                             flight_end = min(flight_end, deadline)
-                        if self._wait_while_in_flight(entry, flight_end, call_by=call_by):
+                        waited = (self._wait_while_in_flight(entry, flight_end) if call_by is None
+                                  else self._wait_while_in_flight(entry, flight_end, call_by=call_by))
+                        if waited:
                             # The owner finished applying it: the resend below is the exact replay that
                             # answers with the stored receipt. ONE fresh replay window, fixed now as an
                             # absolute deadline for this entry and never renewed by a later replay.
