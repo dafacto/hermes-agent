@@ -765,3 +765,108 @@ def test_late_renewal_reschedules_exhausted_release_retry(monkeypatch):
     assert scheduled.count(lease._retry_release) == 2
     assert scheduled[-1]() is False
     assert releases == [('owned', HOLDER)]
+
+
+def test_connection_closed_then_receipt_timeout_still_waits_while_in_flight(owner_db, monkeypatch, tmp_path):
+    """Item 4: an initial ConnectionClosed sets replay_end, but a subsequent WorkerReceiptTimeout
+    on the redialed slow commit must still ask receipt.status once and recover once committed."""
+    db, scope = owner_db
+    clock = SimpleNamespace(now=1000.0)
+
+    def sleep(seconds):
+        clock.now += seconds
+
+    monkeypatch.setattr(store_module, 'time', SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep))
+    monkeypatch.setattr(store_module, 'RECEIPT_RECOVERY_S', 1.0)
+    monkeypatch.setattr(store_module, '_IN_FLIGHT_POLL_S', 0.5)
+    monkeypatch.setattr(store_module, '_IN_FLIGHT_COMMIT_BYTES_PER_S', 100.0)
+    monkeypatch.setattr(store_module, '_RECOVERY_REDIAL_PAUSE_S', 0.1)
+
+    status_polls = []
+    append_attempts = []
+
+    class _SlowAfterDropRPC:
+        asks_receipt_status = True
+
+        def __call__(self, method, **params):
+            if params['operation'] == 'receipt.status':
+                status_polls.append(clock.now)
+                if len(status_polls) == 1:
+                    return {'in_flight': True}
+                return {'in_flight': False}
+            append_attempts.append(params['sequence'])
+            if len(append_attempts) == 1:
+                raise ConnectionClosedError(Close(1006, 'dropped'), None)
+            if len(append_attempts) == 2:
+                # Commit outlasts RECEIPT_RECOVERY_S (1.0 s), so only in-flight recovery can save it.
+                clock.now += 0.8
+                db.worker_executions.persist_operation(**params)
+                raise WorkerReceiptTimeout('worker_receipt_timeout')
+            return db.worker_executions.persist_operation(**params)
+
+    store = RuntimeSessionStore(_SlowAfterDropRPC(), scope, tmp_path / 'outbox')
+    try:
+        rows = [{'role': 'user', 'content': 'x' * 500}]
+        assert store.append_messages_batch('owned', rows) == 1
+        assert store.failure is None and store.journal['pending'] == []
+        assert len(status_polls) == 2
+        assert append_attempts == [1, 1, 1]
+        assert _contents(db) == ['x' * 500]
+        assert _receipts(db) == [1]
+    finally:
+        store.close()
+
+
+def test_in_flight_recovery_after_drop_is_bounded_by_deadline_and_never_repeats(owner_db, monkeypatch, tmp_path):
+    """Item 4: with a caller deadline, in-flight waiting after an initial ConnectionClosed stays
+    bounded by the deadline and runs at most once even if the replay also hits WorkerReceiptTimeout."""
+    db, scope = owner_db
+    clock = SimpleNamespace(now=1000.0)
+
+    def sleep(seconds):
+        clock.now += seconds
+
+    monkeypatch.setattr(store_module, 'time', SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep))
+    monkeypatch.setattr(store_module, '_IN_FLIGHT_POLL_S', 0.25)
+    monkeypatch.setattr(store_module, '_RECOVERY_REDIAL_PAUSE_S', 0.1)
+
+    status_deadlines = []
+    renew_attempts = []
+
+    class _BoundedRPC:
+        asks_receipt_status = True
+
+        def call_by(self, deadline, method, **params):
+            if params['operation'] == 'receipt.status':
+                status_deadlines.append(deadline)
+                if len(status_deadlines) == 1:
+                    return {'in_flight': True}
+                return {'in_flight': False}
+            renew_attempts.append(params['sequence'])
+            if len(renew_attempts) == 1:
+                raise ConnectionClosedError(Close(1006, 'dropped'), None)
+            clock.now += 0.2
+            raise WorkerReceiptTimeout('worker_receipt_timeout')
+
+        def __call__(self, method, **params):
+            return db.worker_executions.persist_operation(**params)
+
+    store = RuntimeSessionStore(_BoundedRPC(), scope, tmp_path / 'outbox')
+    try:
+        assert store.try_acquire_session_turn_lease('owned', HOLDER) is True
+        start = clock.now
+        patience_s = 1.0
+        with pytest.raises(WorkerReceiptTimeout):
+            store.refresh_session_turn_lease('owned', HOLDER, patience_s=patience_s)
+        # In-flight status was checked once (in_flight=True then in_flight=False), bounded by start + patience_s,
+        # and NOT repeated on subsequent WorkerReceiptTimeout attempts before the deadline.
+        assert len(status_deadlines) == 2
+        assert all(d == start + patience_s for d in status_deadlines)
+        assert len(renew_attempts) >= 3
+        assert clock.now <= start + patience_s + 0.25
+        assert store.failure == 'worker_receipt_timeout'
+        assert store._failure_retryable is False
+    finally:
+        store.failure = None
+        store.journal['pending'] = []
+        store.close()

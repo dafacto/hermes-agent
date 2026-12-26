@@ -777,6 +777,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         call_by = getattr(self.rpc, 'call_by', None) if deadline is not None else None
         started, slowest, lost_exc = time.monotonic(), None, None
         replay_end = None  # this entry's one absolute deadline, fixed once (never renewed per replay)
+        flight_checked = False  # receipt.status is waited on at most once per entry
         while True:
             attempt = time.monotonic()
             try:
@@ -789,7 +790,8 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                 if self._receipt_lost(exc):
                     lost_exc = exc
                     slowest = max(slowest or 0.0, time.monotonic() - attempt)
-                    if isinstance(exc, WorkerReceiptTimeout) and replay_end is None:
+                    if isinstance(exc, WorkerReceiptTimeout) and not flight_checked:
+                        flight_checked = True
                         flight_end = started + self._flight_budget_s(entry)
                         if deadline is not None:
                             flight_end = min(flight_end, deadline)
@@ -803,7 +805,8 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                                 raise  # resumed past the deadline (a late status reply): no replay starts
                             slowest = None
                             continue
-                        replay_end = (started + RECEIPT_RECOVERY_S) if deadline is None else deadline
+                        if replay_end is None:
+                            replay_end = (started + RECEIPT_RECOVERY_S) if deadline is None else deadline
                 elif slowest is None or not self._owner_unreachable(exc):
                     if lost_exc is not None and isinstance(exc, WorkerCallDeadline):
                         raise lost_exc from exc
