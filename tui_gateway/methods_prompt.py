@@ -690,11 +690,8 @@ def _persist_session_row_for_submit(rid, session, text=None, display_kind=None, 
                 data=_storage_error_data(failure, _store_error_text(exc)))
     # No turn thread will start, so neither resume nor the busy queue may see
     # this rejected prompt as live. Release the slot a turn would normally own.
-    from tui_gateway.methods_session_interrupt import _settle_turn_steer_tickets
-    _settle_turn_steer_tickets(session, session.get("agent"))
     with session["history_lock"]:
         session["running"] = False
-        session.pop("_turn_steers_closed", None)
         session["last_active"] = time.time()
         session.pop("_hosted_room_task", None)
         _clear_inflight_turn(session)
@@ -720,28 +717,19 @@ def _run_after_agent_ready(
             error_surface=session.get("agent_error_surface") or {"layer": "runtime", "code": "agent_init_failed", "retryable": True})
         with session["history_lock"]:
             session["running"] = False
-            session.pop("_turn_steers_closed", None)
             session["last_active"] = time.time()
         _emit("session.info", sid, _session_info(session.get("agent"), session))
         return
-    early_cancel = False
     with session["history_lock"]:
         if session.get("_turn_cancel_requested") or not session.get("running"):
-            session["_turn_steers_closed"] = True
-            early_cancel = True
-    if early_cancel:
-        from tui_gateway.methods_session_interrupt import _settle_turn_steer_tickets
-        _settle_turn_steer_tickets(session, session.get("agent"), close=False)
-        with session["history_lock"]:
             session["running"] = False
-            session.pop("_turn_steers_closed", None)
             _clear_inflight_turn(session)
             # Without this emit the turn vanishes silently after {"status": "streaming"}.
             _emit("error", sid, {"message": (
                 "Turn cancelled before the agent was ready"
                 if session.get("_turn_cancel_requested")
                 else "Session no longer running before the agent was ready")})
-        return
+            return
     _run_prompt_submit(
         rid, sid, session, text, display_kind=display_kind, display_metadata=display_metadata,
         image_paths=hosted_images, terminal_callback=hosted_terminal_callback, turn_author=turn_author,
@@ -854,7 +842,6 @@ def _lock_in_submit_turn(
             if err is not None:
                 return err, {}
         session["running"] = True
-        session.pop("_turn_steers_closed", None)
         session.pop("_notif_turn_claim", None)  # a stale dispatcher claim never releases this turn
         session["_turn_cancel_requested"] = False
         session["last_active"] = time.time()

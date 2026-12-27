@@ -148,7 +148,7 @@ def _patch_lightweight_gateway(monkeypatch, emitted: list[tuple[str, str, dict |
     monkeypatch.setattr(server, "_replace_batch_user_rows", lambda *a, **k: None)
     monkeypatch.setattr(server, "_replace_queued_user_row_for_turn", lambda *a, **k: None)
     monkeypatch.setattr(server, "_session_compression_in_flight", lambda _s: False)
-    monkeypatch.setattr(server, "_session_uses_compute_host", lambda _s: False)
+    monkeypatch.setattr(server, "_session_uses_compute_host", lambda _s, _cfg=None: False)
     monkeypatch.setattr(server, "_notif_take_for_turn", lambda _sid, _s: (None, None))
     monkeypatch.setattr(server, "_session_turn_admission", lambda _s: _admitted_lock(_s))
     monkeypatch.setattr(server, "_start_session_work", _run_in_thread)
@@ -175,7 +175,10 @@ def _run_in_thread(fn, *, name: str, session: dict):
 def _join_all_threads(session: dict) -> None:
     seen: set[int] = set()
     while True:
-        pending = [t for t in (session.get("_test_threads") or []) if id(t) not in seen]
+        candidates = list(session.get("_test_threads") or [])
+        if (rt := session.get("_run_thread")) is not None and rt is not threading.current_thread():
+            candidates.append(rt)
+        pending = [t for t in candidates if id(t) not in seen]
         if not pending:
             break
         for thread in pending:
@@ -191,7 +194,6 @@ def _completes(emitted: list[tuple[str, str, dict | None]]) -> list[dict]:
 def _start_turn(sid: str, session: dict, text: str) -> None:
     with session["history_lock"]:
         session["running"] = True
-        session.pop("_turn_steers_closed", None)
         session["_turn_cancel_requested"] = False
     assert server._run_prompt_submit("r-prompt", sid, session, text) is True
 
@@ -201,6 +203,27 @@ def _steer_rpc(sid: str, text: str, *, ticket=None, rid: str = "r-steer") -> dic
     if ticket is not None:
         params["ticket"] = ticket
     return server.handle_request({"id": rid, "method": "session.steer", "params": params})
+
+
+def _submit_rpc(sid: str, text: str, *, rid: str = "r-submit", **extra) -> dict:
+    return server.handle_request({"id": rid, "method": "prompt.submit", "params": {"session_id": sid, "text": text, **extra}})
+
+
+def _interrupt_rpc(sid: str, *, rid: str = "r-stop") -> dict:
+    return server.handle_request({"id": rid, "method": "session.interrupt", "params": {"session_id": sid}})
+
+
+def _patch_real_submit_rpc(monkeypatch) -> None:
+    """Allow real ``prompt.submit`` RPC calls to run without touching global config or live storage."""
+    monkeypatch.setattr(server, "_require_transcript_owner", lambda _s: None)
+    monkeypatch.setattr(server, "_persist_session_row_for_submit", lambda *_a, **_k: None)
+    monkeypatch.setattr(server, "_load_dashboard_process_isolation_config", dict)
+    monkeypatch.setattr(server, "_start_agent_build", lambda *_a, **_k: None)
+    monkeypatch.setattr(server, "_restart_completed_failed_agent_build", lambda *_a, **_k: False)
+    monkeypatch.setattr(server, "_tts_stream_stop", lambda: None)
+    monkeypatch.setattr(server, "_resume_wake_after_interrupt", lambda: None)
+    monkeypatch.setattr(server, "_clear_pending", lambda _sid: None)
+    monkeypatch.setattr(server, "_announce_cancelled_gateway_approvals", lambda *_a, **_k: None)
 
 
 # ── Ticket validation, reuse, and ticketless compatibility ───────────────
@@ -929,7 +952,7 @@ def test_manual_compression_queue_correction_never_reports_unread(monkeypatch, t
         with server._manual_compress_turn("sid-mancomp", session):
             resp = _steer_rpc("sid-mancomp", "QUEUED-DURING-MANUAL-COMPRESS", ticket="t-mancomp", rid="r-mc")
             assert resp["result"]["status"] == "queued"
-            assert "_turn_steer_tickets" not in session
+            assert "_turn_steer_gate" not in session
         _join_all_threads(session)
 
         assert prompts_seen == ["QUEUED-DURING-MANUAL-COMPRESS"]
@@ -958,7 +981,7 @@ def test_compute_host_compression_queue_never_reports_unread(monkeypatch):
     resp = _steer_rpc("sid-ch", "queued for compute host", ticket="t-ch", rid="r-ch")
     assert resp["result"]["status"] == "queued"
     assert session["queued_prompt"]["text"] == "queued for compute host"
-    assert "_turn_steer_tickets" not in session
+    assert "_turn_steer_gate" not in session
 
     # Normal compute-host turn.end drains the queued prompt and never emits unread.
     server._on_compute_host_turn_done("r1", "sid-ch", session, {"type": "turn.end"})
@@ -974,4 +997,559 @@ def test_compute_host_compression_queue_never_reports_unread(monkeypatch):
     completes = _completes(emitted)
     assert len(completes) == 1
     assert "steers" not in completes[0]
-    assert "_turn_steer_tickets" not in session
+    assert "_turn_steer_gate" not in session
+
+
+# ── Review regression tests (HIGH 1-3, MEDIUM, LOW a-c, withdraw failure) ──
+
+
+@pytest.mark.parametrize("compression_active", [False, True])
+def test_high1_steer_paused_in_compression_check_cannot_join_turn_b(monkeypatch, tmp_path, compression_active):
+    """HIGH 1: a ticketed steer that arrives during turn A and pauses in
+    ``_session_compression_in_flight`` must be rejected once turn A ends and turn B starts —
+    never accepted into turn B (for both live steer and ``_queue_correction`` paths)."""
+    emitted: list[tuple[str, str, dict | None]] = []
+    _patch_lightweight_gateway(monkeypatch, emitted)
+    _patch_real_submit_rpc(monkeypatch)
+    db = _open_store(tmp_path)
+    agent = _real_agent(db, session_id="sess-h1")
+    session = _make_session(agent, session_key="sess-h1")
+    monkeypatch.setitem(server._sessions, "sid-h1", session)
+
+    in_check = threading.Event()
+    release_check = threading.Event()
+    steer_replies: list[dict] = []
+
+    def slow_compression_check(_sess):
+        in_check.set()
+        assert release_check.wait(timeout=5.0)
+        return compression_active
+
+    monkeypatch.setattr(server, "_session_compression_in_flight", slow_compression_check)
+    steer_thread = threading.Thread(
+        target=lambda: steer_replies.append(_steer_rpc("sid-h1", "A-ONLY-STEER", ticket="t-a", rid="r-a")),
+        daemon=True,
+    )
+
+    calls: list[list[str]] = []
+
+    def model_call(api_kwargs):
+        calls.append([str(m.get("content") or "") for m in api_kwargs.get("messages", [])])
+        if len(calls) == 1:
+            # Turn A is running: launch A's steer and wait until it pauses in compression check,
+            # then queue Turn B through real prompt.submit so Turn B starts as soon as Turn A ends.
+            steer_thread.start()
+            assert in_check.wait(timeout=5.0)
+            busy_resp = _submit_rpc("sid-h1", "turn B", rid="r-sub-b", queued=True)
+            assert busy_resp.get("result", {}).get("status") == "queued", busy_resp
+            return _mock_response(content="done A", finish_reason="stop")
+        if len(calls) == 2:
+            # Turn B is now running: release Turn A's paused steer and run a tool so any leaked
+            # steer buffered on the agent would be drained into Turn B's next request.
+            release_check.set()
+            steer_thread.join(timeout=5.0)
+            assert not steer_thread.is_alive()
+            call = SimpleNamespace(id="c1", type="function", function=SimpleNamespace(name=_PROBE_TOOL, arguments="{}"))
+            return _mock_response(content=None, finish_reason="tool_calls", tool_calls=[call])
+        return _mock_response(content="done B", finish_reason="stop")
+
+    agent._interruptible_api_call = model_call
+    try:
+        sub_a = _submit_rpc("sid-h1", "turn A", rid="r-sub-a")
+        assert sub_a.get("result", {}).get("status") == "streaming", sub_a
+        _join_all_threads(session)
+
+        assert len(steer_replies) == 1
+        assert steer_replies[0]["result"] == {"status": "rejected", "text": "A-ONLY-STEER"}
+        assert len(calls) == 3
+        assert not any("A-ONLY-STEER" in text for row in calls for text in row)
+        assert [p.get("steers") for p in _completes(emitted)] == [None, None]
+        assert agent._pending_steer is None
+        assert session.get("queued_prompt") is None
+    finally:
+        db.close()
+
+
+def test_high2_mixed_ticketless_and_ticketed_steer_during_tool_then_stop_preserves_ticketless(monkeypatch, tmp_path):
+    """HIGH 2: when ticketless and ticketed steers drain together during a tool call and the user
+    presses Stop before the next model request, removing the ticketed part must leave the
+    ticketless part(s) byte-identical to a ticketless-only run in memory and in SQLite."""
+
+    def _run_tool_stop_case(name: str, steer_specs: list[tuple[str, str | None]]):
+        emitted: list[tuple[str, str, dict | None]] = []
+        _patch_lightweight_gateway(monkeypatch, emitted)
+        _patch_real_submit_rpc(monkeypatch)
+        db = _open_store(tmp_path / name)
+        sid = f"sid-{name}"
+        sess_key = f"sess-{name}"
+        agent = _real_agent(db, session_id=sess_key)
+        session = _make_session(agent, session_key=sess_key)
+        monkeypatch.setitem(server._sessions, sid, session)
+
+        def model_call(_api_kwargs):
+            call = SimpleNamespace(id="c1", type="function", function=SimpleNamespace(name=_PROBE_TOOL, arguments="{}"))
+            return _mock_response(content=None, finish_reason="tool_calls", tool_calls=[call])
+
+        _TOOL_HOOKS.clear()
+        for idx, (text, ticket) in enumerate(steer_specs):
+            _TOOL_HOOKS.append(
+                lambda _t=text, _tk=ticket, _i=idx: assert_queued(_steer_rpc(sid, _t, ticket=_tk, rid=f"r-{_i}"))
+            )
+        _TOOL_HOOKS.append(lambda: assert_interrupted(_interrupt_rpc(sid, rid="r-stop")))
+        agent._interruptible_api_call = model_call
+        try:
+            sub = _submit_rpc(sid, "turn A", rid="r-sub")
+            assert sub.get("result", {}).get("status") == "streaming", sub
+            _join_all_threads(session)
+            transcript = _transcript_texts(db, sess_key)
+            history_texts = [str(m.get("content") or "") for m in session["history"]]
+            completes = _completes(emitted)
+            return transcript, history_texts, completes, agent._pending_steer, turn_liveness.reconcile_steer_tickets(agent)
+        finally:
+            _TOOL_HOOKS.clear()
+            db.close()
+
+    def assert_interrupted(resp: dict) -> None:
+        assert resp.get("result", {}).get("status") == "interrupted", resp
+
+    # Baseline 1: two ticketless steers only.
+    base_two_db, base_two_mem, base_two_comp, base_two_buf, _ = _run_tool_stop_case(
+        "base-two", [("legacy-first", None), ("legacy-second", None)],
+    )
+    # Mixed 1: ticketed steer sandwiched between two ticketless steers (checks order + no drop/dup).
+    mix_mid_db, mix_mid_mem, mix_mid_comp, mix_mid_buf, mix_mid_rec = _run_tool_stop_case(
+        "mix-mid", [("legacy-first", None), ("tracked-mid", "t-mid"), ("legacy-second", None)],
+    )
+    assert mix_mid_db == base_two_db
+    assert mix_mid_mem == base_two_mem
+    assert not any("tracked-mid" in text for text in mix_mid_db)
+    assert not any("tracked-mid" in text for text in mix_mid_mem)
+    assert base_two_comp[0].get("steers") is None
+    assert mix_mid_comp[0]["status"] == "interrupted"
+    assert mix_mid_comp[0]["steers"] == {"t-mid": "unread"}
+    assert base_two_buf is None and mix_mid_buf is None and mix_mid_rec == {}
+
+    # Baseline 2: one ticketless steer only.
+    base_one_db, base_one_mem, _, _, _ = _run_tool_stop_case("base-one", [("legacy-after", None)])
+    # Mixed 2: ticketed steer BEFORE ticketless steer.
+    mix_first_db, mix_first_mem, mix_first_comp, mix_first_buf, mix_first_rec = _run_tool_stop_case(
+        "mix-first", [("tracked-before", "t-before"), ("legacy-after", None)],
+    )
+    assert mix_first_db == base_one_db
+    assert mix_first_mem == base_one_mem
+    assert not any("tracked-before" in text for text in mix_first_db)
+    assert mix_first_comp[0]["status"] == "interrupted"
+    assert mix_first_comp[0]["steers"] == {"t-before": "unread"}
+    assert mix_first_buf is None and mix_first_rec == {}
+
+
+def test_high3a_stop_before_worker_ready_never_accepts_then_drops_ticket(monkeypatch, tmp_path):
+    """HIGH 3a: a Stop landing after ``prompt.submit`` claimed the turn but before the worker
+    passes ``_wait_agent_for_prompt`` emits only ``error`` (no ``message.complete``). A ticketed
+    steer in that pre-ready window must be refused (``rejected``) rather than accepted and
+    silently discarded."""
+    emitted: list[tuple[str, str, dict | None]] = []
+    _patch_lightweight_gateway(monkeypatch, emitted)
+    _patch_real_submit_rpc(monkeypatch)
+    db = _open_store(tmp_path)
+    agent = _real_agent(db, session_id="sess-h3a")
+    session = _make_session(agent, session_key="sess-h3a")
+    monkeypatch.setitem(server._sessions, "sid-h3a", session)
+
+    in_wait = threading.Event()
+    release_wait = threading.Event()
+
+    def paused_wait(_sess, _rid, _sid):
+        in_wait.set()
+        assert release_wait.wait(timeout=5.0)
+
+    monkeypatch.setattr(server, "_wait_agent_for_prompt", paused_wait)
+    try:
+        sub = _submit_rpc("sid-h3a", "turn A", rid="r-sub")
+        assert sub.get("result", {}).get("status") == "streaming", sub
+        assert in_wait.wait(timeout=5.0)
+
+        steer_resp = _steer_rpc("sid-h3a", "cancel before launch", ticket="t-early", rid="r-early")
+        stop_resp = _interrupt_rpc("sid-h3a", rid="r-stop")
+        release_wait.set()
+        _join_all_threads(session)
+
+        assert steer_resp["result"] == {"status": "rejected", "text": "cancel before launch"}
+        assert stop_resp["result"]["status"] == "interrupted"
+        assert _completes(emitted) == []
+        assert any(kind == "error" for kind, _, _ in emitted)
+        assert agent._pending_steer is None
+        assert turn_liveness.reconcile_steer_tickets(agent) == {}
+    finally:
+        db.close()
+
+
+def test_high3b_exception_after_settle_preserves_steers_on_recovery_complete_and_reports_once(monkeypatch, tmp_path):
+    """HIGH 3b: (a) an exception after ``_complete_turn_payload`` settled tickets but before
+    ``message.complete`` is emitted still carries ``steers`` on the recovery ``message.complete``;
+    (b) an exception after ``message.complete`` was already emitted does not report them twice."""
+    emitted: list[tuple[str, str, dict | None]] = []
+    _patch_lightweight_gateway(monkeypatch, emitted)
+    _patch_real_submit_rpc(monkeypatch)
+    monkeypatch.setattr(server, "_CRASH_LOG", str(tmp_path / "crash.log"))
+    db = _open_store(tmp_path)
+    agent = _real_agent(db, session_id="sess-h3b")
+    session = _make_session(agent, session_key="sess-h3b")
+    monkeypatch.setitem(server._sessions, "sid-h3b", session)
+
+    real_render = server.render_message
+    try:
+        # (a) Exception inside render_message (after settlement, before message.complete emit).
+        def fail_render(raw, cols):
+            if raw == "ok-render-fault":
+                raise ValueError("render fault")
+            return real_render(raw, cols)
+
+        monkeypatch.setattr(server, "render_message", fail_render)
+
+        def api_a(_kw):
+            assert_queued(_steer_rpc("sid-h3b", "LATE-RENDER-FAULT", ticket="t-render", rid="r-rf"))
+            return _mock_response(content="ok-render-fault", finish_reason="stop")
+
+        agent._interruptible_api_call = api_a
+        assert _submit_rpc("sid-h3b", "turn A", rid="r-sub-a")["result"]["status"] == "streaming"
+        _join_all_threads(session)
+
+        completes = _completes(emitted)
+        assert len(completes) == 1
+        assert completes[0]["status"] == "error"
+        assert completes[0]["steers"] == {"t-render": "unread"}
+        assert agent._pending_steer is None
+
+        # (b) Exception AFTER message.complete succeeded: tickets are reported once only.
+        monkeypatch.setattr(server, "render_message", real_render)
+        emitted.clear()
+        monkeypatch.setattr(
+            server, "_after_complete_turn", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("post-emit boom")),
+        )
+
+        def api_b(_kw):
+            assert_queued(_steer_rpc("sid-h3b", "LATE-POST-EMIT", ticket="t-once", rid="r-once"))
+            return _mock_response(content="ok-post-emit", finish_reason="stop")
+
+        agent._interruptible_api_call = api_b
+        assert _submit_rpc("sid-h3b", "turn B", rid="r-sub-b")["result"]["status"] == "streaming"
+        _join_all_threads(session)
+
+        completes = _completes(emitted)
+        assert len(completes) == 2
+        assert completes[0]["status"] == "complete"
+        assert completes[0]["steers"] == {"t-once": "unread"}
+        assert completes[1]["status"] == "error"
+        assert "steers" not in completes[1]
+        assert agent._pending_steer is None
+    finally:
+        db.close()
+
+
+def test_medium_stop_during_admit_cannot_be_erased_by_clear_interrupt(monkeypatch, tmp_path):
+    """MEDIUM: ``_admit_prompt_turn`` keeps the generation check and ``clear_interrupt()`` in one
+    atomic ``history_lock`` block so a Stop cannot land between them and be erased."""
+    import sys
+
+    emitted: list[tuple[str, str, dict | None]] = []
+    _patch_lightweight_gateway(monkeypatch, emitted)
+    _patch_real_submit_rpc(monkeypatch)
+    db = _open_store(tmp_path)
+    agent = _real_agent(db, session_id="sess-med")
+    session = _make_session(agent, session_key="sess-med")
+    monkeypatch.setitem(server._sessions, "sid-med", session)
+
+    stop_done = threading.Event()
+
+    class _AfterAdmitLock:
+        def __init__(self):
+            self._lock = threading.Lock()
+            self._fired = False
+
+        def acquire(self, *a, **k):
+            return self._lock.acquire(*a, **k)
+
+        def release(self):
+            self._lock.release()
+
+        def locked(self):
+            return self._lock.locked()
+
+        def __enter__(self):
+            self._lock.acquire()
+            return self
+
+        def __exit__(self, *a):
+            self._lock.release()
+            if not self._fired and sys._getframe(1).f_code.co_name == "_admit_prompt_turn":
+                self._fired = True
+
+                def _fire_stop():
+                    try:
+                        _interrupt_rpc("sid-med", rid="r-stop")
+                    finally:
+                        stop_done.set()
+
+                stop_thread = threading.Thread(target=_fire_stop, daemon=True)
+                stop_thread.start()
+                assert stop_done.wait(timeout=5.0)
+                stop_thread.join(timeout=5.0)
+
+    session["history_lock"] = _AfterAdmitLock()
+    session["_run_thread"] = threading.current_thread()
+    session["running"] = True
+
+    model_calls: list[int] = []
+
+    def model_call(_kw):
+        model_calls.append(1)
+        if agent._interrupt_requested:
+            raise InterruptedError("stopped")
+        return _mock_response(content="should not run", finish_reason="stop")
+
+    agent._interruptible_api_call = model_call
+    try:
+        server._run_prompt_submit(
+            "r-q", "sid-med", session, "queued prompt",
+            queued_prompt_generation=int(session.get("_queued_prompt_generation", 0)),
+        )
+        _join_all_threads(session)
+
+        assert stop_done.is_set()
+        assert model_calls == []
+        completes = _completes(emitted)
+        assert len(completes) == 1
+        assert completes[0]["status"] == "interrupted"
+    finally:
+        db.close()
+
+
+def test_low_a_early_cancel_atomic_lock_cannot_release_turn_b_slot(monkeypatch, tmp_path):
+    """LOW a: ``_run_after_agent_ready``'s early-cancel path checks cancellation and releases
+    ``running`` / ``inflight_turn`` in one atomic ``history_lock`` block so turn A cannot release
+    a newly admitted turn B's slot."""
+    import sys
+
+    emitted: list[tuple[str, str, dict | None]] = []
+    _patch_lightweight_gateway(monkeypatch, emitted)
+    _patch_real_submit_rpc(monkeypatch)
+    db = _open_store(tmp_path)
+    agent = _real_agent(db, session_id="sess-lowa")
+    session = _make_session(agent, session_key="sess-lowa")
+    monkeypatch.setitem(server._sessions, "sid-lowa", session)
+
+    in_wait = threading.Event()
+    release_wait = threading.Event()
+    turn_b_result: list[dict] = []
+    turn_b_started = threading.Event()
+    turn_b_done = threading.Event()
+
+    def paused_wait(_sess, _rid, _sid):
+        in_wait.set()
+        assert release_wait.wait(timeout=5.0)
+
+    monkeypatch.setattr(server, "_wait_agent_for_prompt", paused_wait)
+
+    class _AfterReadyLock:
+        def __init__(self):
+            self._lock = threading.Lock()
+            self._fired = False
+
+        def acquire(self, *a, **k):
+            return self._lock.acquire(*a, **k)
+
+        def release(self):
+            self._lock.release()
+
+        def locked(self):
+            return self._lock.locked()
+
+        def __enter__(self):
+            self._lock.acquire()
+            return self
+
+        def __exit__(self, *a):
+            self._lock.release()
+            if not self._fired and sys._getframe(1).f_code.co_name == "_run_after_agent_ready":
+                self._fired = True
+
+                def _claim_turn_b():
+                    try:
+                        turn_b_started.set()
+                        err, _ = server._lock_in_submit_turn("r-b", "sid-lowa", session, "turn B", {}, False, None, None, None)
+                        turn_b_result.append({"err": err, "running": session["running"], "inflight": session.get("inflight_turn")})
+                    finally:
+                        turn_b_done.set()
+
+                th_b = threading.Thread(target=_claim_turn_b, daemon=True)
+                th_b.start()
+                assert turn_b_done.wait(timeout=5.0)
+                th_b.join(timeout=5.0)
+
+    session["history_lock"] = _AfterReadyLock()
+    try:
+        assert _submit_rpc("sid-lowa", "turn A", rid="r-sub-a")["result"]["status"] == "streaming"
+        assert in_wait.wait(timeout=5.0)
+        assert _interrupt_rpc("sid-lowa", rid="r-stop")["result"]["status"] == "interrupted"
+        release_wait.set()
+        _join_all_threads(session)
+
+        assert turn_b_started.is_set() and len(turn_b_result) == 1
+        assert turn_b_result[0]["err"] is None
+        # Turn A's early-cancel returned WITHOUT clobbering Turn B's claimed running/inflight slot.
+        assert session["running"] is True
+        assert isinstance(session.get("inflight_turn"), dict)
+        assert session["inflight_turn"].get("user") == "turn B"
+    finally:
+        db.close()
+
+
+def test_low_b_steer_before_run_thread_exists_cannot_enter_next_turn(monkeypatch, tmp_path):
+    """LOW b: a ticketed steer arriving after ``prompt.submit`` claims ``running=True`` but before
+    ``_run_thread`` starts (so Stop clears ``running`` immediately) must be rejected and never
+    enter the next turn."""
+    emitted: list[tuple[str, str, dict | None]] = []
+    _patch_lightweight_gateway(monkeypatch, emitted)
+    _patch_real_submit_rpc(monkeypatch)
+    db = _open_store(tmp_path)
+    agent = _real_agent(db, session_id="sess-lowb")
+    session = _make_session(agent, session_key="sess-lowb")
+    monkeypatch.setitem(server._sessions, "sid-lowb", session)
+
+    before_thread = threading.Event()
+    release_submit = threading.Event()
+    steer_replies: list[dict] = []
+    stop_replies: list[dict] = []
+
+    def pause_before_thread(*_a, **_k):
+        before_thread.set()
+        assert release_submit.wait(timeout=5.0)
+
+    monkeypatch.setattr(server, "_persist_session_row_for_submit", pause_before_thread)
+
+    calls: list[list[str]] = []
+
+    def model_call(api_kwargs):
+        calls.append([str(m.get("content") or "") for m in api_kwargs.get("messages", [])])
+        if len(calls) == 1:
+            call = SimpleNamespace(id="c1", type="function", function=SimpleNamespace(name=_PROBE_TOOL, arguments="{}"))
+            return _mock_response(content=None, finish_reason="tool_calls", tool_calls=[call])
+        return _mock_response(content="done B", finish_reason="stop")
+
+    agent._interruptible_api_call = model_call
+    try:
+        sub_a_holder: list[dict] = []
+        sub_a_thread = threading.Thread(
+            target=lambda: sub_a_holder.append(_submit_rpc("sid-lowb", "turn A", rid="r-sub-a")),
+            daemon=True,
+        )
+        sub_a_thread.start()
+        assert before_thread.wait(timeout=5.0)
+
+        # Turn A claimed running=True, but _run_thread does not exist yet.
+        assert session.get("running") is True
+        assert session.get("_run_thread") is None
+        steer_replies.append(_steer_rpc("sid-lowb", "OLD-TURN-TEXT", ticket="t-prethread", rid="r-pt"))
+        stop_replies.append(_interrupt_rpc("sid-lowb", rid="r-stop"))
+        release_submit.set()
+        sub_a_thread.join(timeout=5.0)
+        _join_all_threads(session)
+
+        assert steer_replies[0]["result"] == {"status": "rejected", "text": "OLD-TURN-TEXT"}
+        assert stop_replies[0]["result"]["status"] == "interrupted"
+        assert agent._pending_steer is None
+
+        # Start Turn B normally (restore fast _persist_session_row_for_submit).
+        monkeypatch.setattr(server, "_persist_session_row_for_submit", lambda *_a, **_k: None)
+        emitted.clear()
+        assert _submit_rpc("sid-lowb", "turn B", rid="r-sub-b")["result"]["status"] == "streaming"
+        _join_all_threads(session)
+
+        assert len(calls) == 2
+        assert not any("OLD-TURN-TEXT" in text for row in calls for text in row)
+        assert [p.get("steers") for p in _completes(emitted)] == [None]
+    finally:
+        db.close()
+
+
+def test_low_c_blocked_at_expansion_never_accepts_ticketed_steer(monkeypatch, tmp_path):
+    """LOW c: a blocked ``@``-expansion exits ``run_body`` with only an ``error`` event and no
+    ``message.complete``. A ticketed steer arriving during ``@``-expansion must be rejected
+    rather than accepted and silently settled without a ``message.complete``."""
+    import agent.context_references as cr
+
+    emitted: list[tuple[str, str, dict | None]] = []
+    _patch_lightweight_gateway(monkeypatch, emitted)
+    _patch_real_submit_rpc(monkeypatch)
+    db = _open_store(tmp_path)
+    agent = _real_agent(db, session_id="sess-lowc")
+    session = _make_session(agent, session_key="sess-lowc")
+    monkeypatch.setitem(server._sessions, "sid-lowc", session)
+
+    steer_replies: list[dict] = []
+
+    def blocked_expand(*_a, **_k):
+        steer_replies.append(_steer_rpc("sid-lowc", "DURING-EXPANSION", ticket="t-at", rid="r-at"))
+        return SimpleNamespace(blocked=True, warnings=["Context injection refused."], message="")
+
+    monkeypatch.setattr(cr, "preprocess_context_references", blocked_expand)
+    try:
+        sub = _submit_rpc("sid-lowc", "look @file:x", rid="r-sub")
+        assert sub.get("result", {}).get("status") == "streaming", sub
+        _join_all_threads(session)
+
+        assert len(steer_replies) == 1
+        assert steer_replies[0]["result"] == {"status": "rejected", "text": "DURING-EXPANSION"}
+        assert _completes(emitted) == []
+        assert any(kind == "error" for kind, _, _ in emitted)
+        assert agent._pending_steer is None
+        assert turn_liveness.reconcile_steer_tickets(agent) == {}
+    finally:
+        db.close()
+
+
+def test_withdraw_steer_exception_reports_unconfirmed_and_does_not_leak_to_next_turn(monkeypatch, tmp_path):
+    """If ``agent.withdraw_steer`` raises during settlement, the ticket stays ``unconfirmed`` and
+    best-effort cleanup removes the ticketed text so it cannot leak into a later turn."""
+    emitted: list[tuple[str, str, dict | None]] = []
+    _patch_lightweight_gateway(monkeypatch, emitted)
+    _patch_real_submit_rpc(monkeypatch)
+    db = _open_store(tmp_path)
+    agent = _real_agent(db, session_id="sess-wd")
+    session = _make_session(agent, session_key="sess-wd")
+    monkeypatch.setitem(server._sessions, "sid-wd", session)
+
+    calls: list[list[str]] = []
+
+    def model_call(api_kwargs):
+        calls.append([str(m.get("content") or "") for m in api_kwargs.get("messages", [])])
+        if len(calls) == 1:
+            assert_queued(_steer_rpc("sid-wd", "A-ONLY-FAIL-WD", ticket="t-wd", rid="r-wd"))
+            return _mock_response(content="done A", finish_reason="stop")
+        if len(calls) == 2:
+            call = SimpleNamespace(id="c1", type="function", function=SimpleNamespace(name=_PROBE_TOOL, arguments="{}"))
+            return _mock_response(content=None, finish_reason="tool_calls", tool_calls=[call])
+        return _mock_response(content="done B", finish_reason="stop")
+
+    agent._interruptible_api_call = model_call
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(agent, "withdraw_steer", lambda _ticket: (_ for _ in ()).throw(RuntimeError("unavailable")))
+            assert _submit_rpc("sid-wd", "turn A", rid="r-sub-a")["result"]["status"] == "streaming"
+            _join_all_threads(session)
+
+        completes = _completes(emitted)
+        assert len(completes) == 1
+        assert completes[0]["steers"] == {"t-wd": "unconfirmed"}
+        assert agent._pending_steer is None
+
+        emitted.clear()
+        assert _submit_rpc("sid-wd", "turn B", rid="r-sub-b")["result"]["status"] == "streaming"
+        _join_all_threads(session)
+
+        assert len(calls) == 3
+        assert not any("A-ONLY-FAIL-WD" in text for row in calls for text in row)
+        assert _completes(emitted)[0].get("steers") is None
+    finally:
+        db.close()

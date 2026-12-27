@@ -376,13 +376,53 @@ def note_model_dispatch(agent) -> None:
         staged.clear()
 
 
+def _update_row_metadata(row: dict, kept_parts: list[SteerPart], voice_aside_key: str, spoken_mode_fn) -> None:
+    meta = dict(row.get("display_metadata") or {})
+    for key in (voice_aside_key, "submission_id", "submission_ids"):
+        meta.pop(key, None)
+    if spoken_mode_fn(part.voice for part in kept_parts):
+        meta[voice_aside_key] = True
+    if named := _submission_metadata(kept_parts):
+        meta.update(named)
+    if meta:
+        row["display_metadata"] = meta
+    else:
+        row.pop("display_metadata", None)
+
+
+def _rewrite_staged_row_for_ticketless(row: dict, all_parts: list[SteerPart], kept_parts: list[SteerPart]) -> None:
+    """Keep the ticketless parts of a mixed staged row in place, formatted identically to a
+    ticketless-only drain, so removing undispatched ticketed parts never drops or reorders them."""
+    from agent.prompt_builder import STEER_DISPLAY_KIND, format_steer_marker
+    from agent.voice_turn_route import framed_steer_text, spoken_mode
+    from session_rules.turns import VOICE_ASIDE_DISPLAY_METADATA_KEY
+
+    if row.get("display_kind") == STEER_DISPLAY_KIND:
+        kept_text = "\n".join(part.text for part in kept_parts)
+        row["content"] = format_steer_marker(kept_text).lstrip()
+        voice_parts = [(part.text, part.voice) for part in kept_parts]
+        if any(mode for _, mode in voice_parts):
+            row["api_content"] = format_steer_marker(framed_steer_text(voice_parts)).lstrip()
+        else:
+            row.pop("api_content", None)
+    else:
+        old_text = _redirect_text(all_parts) or ""
+        kept_text = _redirect_text(kept_parts) or ""
+        row["content"] = kept_text
+        api_content = row.get("api_content")
+        if isinstance(api_content, str) and old_text and api_content.endswith(old_text):
+            row["api_content"] = api_content[:-len(old_text)] + kept_text
+    _update_row_metadata(row, kept_parts, VOICE_ASIDE_DISPLAY_METADATA_KEY, spoken_mode)
+
+
 def take_back_undispatched_steers(agent, messages: list) -> int:
     """The turn ends before dispatching the request that would carry a staged steer row (an interrupt,
     budget exit, preflight break, or rate-limit exit landed after the drain): take the row out of
     ``messages`` and put its steers back in the buffer, tickets unread, so the owner's settlement
-    returns each transfer to its queue place and it runs once. A row already persisted stays (its
-    text is in the transcript; re-running it would duplicate it). Returns the number of rows taken
-    back."""
+    returns each transfer to its queue place and it runs once. When a row mixed ticketless and
+    ticketed parts, keep the ticketless parts in place in ``messages`` and take back only the
+    ticketed ones. A row already persisted stays (its text is in the transcript; re-running it
+    would duplicate it). Returns the number of rows taken back."""
     taken = 0
     with _ic_lock(agent, "_pending_steer_lock"):
         staged = _undispatched_steer_rows(agent)
@@ -398,10 +438,17 @@ def take_back_undispatched_steers(agent, messages: list) -> int:
                 continue
             messages[index].pop(_STEER_STAGE_KEY, None)
             row.pop(_STEER_STAGE_KEY, None)
-            del messages[index]
-            for part in parts:
+            ticketless = [part for part in parts if part.ticket is None]
+            ticketed = [part for part in parts if part.ticket is not None]
+            if ticketless:
+                _rewrite_staged_row_for_ticketless(messages[index], parts, ticketless)
+                if messages[index] is not row:
+                    _rewrite_staged_row_for_ticketless(row, parts, ticketless)
+            else:
+                del messages[index]
+            for part in ticketed:
                 _steer_fates(agent).pop(part.ticket, None)
-            restored.extend(parts)
+            restored.extend(ticketed)
             taken += 1
         staged.clear()
         if restored:  # drained first, so they go back ahead of anything steered since

@@ -158,30 +158,18 @@ _KANBAN_POLL_SECONDS = _LOOP_POLL_SECONDS = 5.0
 
 
 def _notif_release_turn(session: dict) -> None:
-    from tui_gateway.methods_session_interrupt import _settle_turn_steer_tickets
-    _settle_turn_steer_tickets(session, session.get("agent"))
     with session["history_lock"]:
         session["running"] = False
-        session.pop("_turn_steers_closed", None)
         session.pop("_notif_turn_claim", None)
 
 
 def _notif_release_claim(session: dict, claim) -> None:
     """Release ``running`` only while it is still ``claim``'s: admission that refused (or a turn that ended) already
     released it, and a user prompt may own ``running`` since — clearing it would run two turns on one agent."""
-    owned = False
     with session["history_lock"]:
         if claim is not None and session.get("_notif_turn_claim") is claim:
-            session["_turn_steers_closed"] = True
-            owned = True
-    if owned:
-        from tui_gateway.methods_session_interrupt import _settle_turn_steer_tickets
-        _settle_turn_steer_tickets(session, session.get("agent"), close=False)
-        with session["history_lock"]:
-            if session.get("_notif_turn_claim") is claim:
-                session["running"] = False
-                session.pop("_turn_steers_closed", None)
-                session.pop("_notif_turn_claim", None)
+            session["running"] = False
+            session.pop("_notif_turn_claim", None)
 
 
 def _notif_claim_turn(session: dict) -> bool:
@@ -192,7 +180,6 @@ def _notif_claim_turn(session: dict) -> bool:
         if not admitted or session.get("running") or session.get("_turn_cancel_requested"):
             return False
         session["running"] = True
-        session.pop("_turn_steers_closed", None)
         session["_notif_turn_claim"] = object()  # this claim's identity; every release of it pops the token
         return True
 

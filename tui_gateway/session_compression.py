@@ -251,12 +251,9 @@ def _manual_compress_turn(sid: str, session: dict):
     try:
         yield
     finally:
-        from tui_gateway.methods_session_interrupt import _settle_turn_steer_tickets
-        _settle_turn_steer_tickets(session, session.get("agent"))
         with session["history_lock"]:
             session.pop("_manual_compress_active", None)
             session["running"] = False
-            session.pop("_turn_steers_closed", None)
         # The compaction emitted session.info with running=true; close that edge or Desktop latches busy.
         _emit_session_info_for_session(sid, session)
         _drain_queued_prompt("__compress__", sid, session)

@@ -301,12 +301,9 @@ def _apply_compute_host_metadata_mirror(session: dict, frame: dict | None) -> No
 
 
 def _on_compute_host_turn_done(rid: str, sid: str, session: dict, frame: dict) -> None:
-    from tui_gateway.methods_session_interrupt import _settle_turn_steer_tickets
-    _settle_turn_steer_tickets(session, session.get("agent"))
     with session["history_lock"]:
         _compute_host_adopt_frame_meta(session, frame)
         session["running"] = False
-        session.pop("_turn_steers_closed", None)
         session["last_active"] = time.time()
         _clear_inflight_turn(session)
         session.pop("_compute_host_open_request", None)
