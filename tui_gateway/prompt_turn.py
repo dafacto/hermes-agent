@@ -161,24 +161,36 @@ def _admit_prompt_turn(
             "Refusing turn for session %s at _run_prompt_submit: %s",
             session.get("session_key") or sid,
             getattr(ownership_refusal, "reason", None) or "refused")
+        from tui_gateway.methods_session_interrupt import _settle_turn_steer_tickets
+        _settle_turn_steer_tickets(session, session.get("agent"))
         with session["history_lock"]:
             session["running"] = False
+            session.pop("_turn_steers_closed", None)
             session.pop("_submit_user_row", None)  # no turn runs: the submit-time row stays as the send
         if report_ownership_refusal:
             _emit("error", sid, {"message": str(ownership_refusal)})
         return None
+    early_abort = False
     with session["history_lock"]:
         if session.get("_closing") or (
             queued_prompt_generation is not None
             and int(session.get("_queued_prompt_generation", 0)) != queued_prompt_generation):
-            session["running"] = False
+            session["_turn_steers_closed"] = True
             session.pop("_submit_user_row", None)
             if session.get("_closing") and session.get("active_session_lease") is not held_lease:
                 # Close stops waiting for this thread after a grace and then finalizes. A lease this
                 # admission claimed after that finalize has no other code path that releases it; one
                 # the session already held stays for close's own handoff (_settle_isolated_turn_before_close).
                 _release_active_session_slot(session)
-            return None
+            early_abort = True
+    if early_abort:
+        from tui_gateway.methods_session_interrupt import _settle_turn_steer_tickets
+        _settle_turn_steer_tickets(session, session.get("agent"), close=False)
+        with session["history_lock"]:
+            session["running"] = False
+            session.pop("_turn_steers_closed", None)
+        return None
+    with session["history_lock"]:
         images = list(session.get("attached_images", []) if image_paths is None else image_paths)
         if image_paths is None:
             # Queued audio/video ride with the images; _route_turn_images splits them by kind.
@@ -529,6 +541,7 @@ def _run_post_turn_followups(
             if session.get("_turn_cancel_requested"):
                 return  # the user pressed Stop; the goal resumes after their next prompt
             session["running"] = True
+            session.pop("_turn_steers_closed", None)
             session["_notif_turn_claim"] = object()  # _dispatch_followup_turn's failure release frees only this claim
         _dispatch_followup_turn(rid, sid, session, goal_followup, "goal continuation dispatch")
     # Safety net for completion events that arrived mid-turn.  Ownership is positive-proof
@@ -1112,6 +1125,13 @@ def _pause_mark(session: dict, status: str) -> dict:
     return {"paused": True} if status == "interrupted" and pause is True else {}
 
 
+def _steers_mark(session: dict, agent: Any) -> dict:
+    """``{"steers": {ticket: state}}`` when ticketed steers ran in this turn, else ``{}``."""
+    from tui_gateway.methods_session_interrupt import _settle_turn_steer_tickets
+    steers = _settle_turn_steer_tickets(session, agent)
+    return {"steers": steers} if steers else {}
+
+
 def _complete_turn_payload(session: dict, st: _TurnRun, status_note: str | None, cols: int):
     """``(payload, raw, status)`` for message.complete; retains/clears the inflight turn and
     settles the hosted-room terminal receipt."""
@@ -1141,7 +1161,10 @@ def _complete_turn_payload(session: dict, st: _TurnRun, status_note: str | None,
     receipt = _persisted_turn_receipt(st, raw, status)
     if _is_bot_mode_session(session):
         raw = _bot_mode_delivery_text(raw, successful=status == "complete")
-    payload = {"text": raw, "usage": _get_usage(agent), "status": status, **_pause_mark(session, status)}
+    payload = {
+        "text": raw, "usage": _get_usage(agent), "status": status,
+        **_pause_mark(session, status), **_steers_mark(session, agent),
+    }
     if receipt:
         payload["persisted_turn"] = receipt
     if last_reasoning:
@@ -1423,8 +1446,12 @@ def _run_prompt_submit(
                 reset_transport(transport_token)
                 # A stale interim closure must not fire during a later turn.
                 st.agent.interim_assistant_callback = None
+                # Backstop for early-return paths (e.g. blocked @-expansion) that skipped message.complete.
+                from tui_gateway.methods_session_interrupt import _settle_turn_steer_tickets
+                _settle_turn_steer_tickets(session, st.agent)
                 with session["history_lock"]:
                     session["running"] = False
+                    session.pop("_turn_steers_closed", None)
                     session["last_active"] = time.time()
                     session.pop("_turn_user_input", None)  # per turn: never leaks into the next one
                     if not st.error_retained:
@@ -1478,8 +1505,11 @@ def _run_prompt_submit(
                 _reopen_routed_session_row(routing, sid, session)
             can_start = _start_session_work(run, name=f"prompt-turn-{sid}", session=session) is not None
     if not can_start:
+        from tui_gateway.methods_session_interrupt import _settle_turn_steer_tickets
+        _settle_turn_steer_tickets(session, session.get("agent"))
         with session["history_lock"]:
             session["running"] = False
+            session.pop("_turn_steers_closed", None)
             if session.get(SESSION_KEY) is segments:
                 session.pop(SESSION_KEY)
     return can_start

@@ -4167,6 +4167,7 @@ export interface SessionCorrectionParams {
   text: string
   voice_aside?: VoiceAside | null
   attachments?: Record<string, string>[] | null
+  ticket?: string | null
 }
 export interface SessionCorrectionResult {
   status: CorrectionStatus
@@ -6796,6 +6797,7 @@ export interface MessageCompletePayload {
   persisted_turn?: PersistedTurn | null
   paused?: boolean | null
   unsaved?: string | null
+  steers?: Record<string, 'read' | 'unread' | 'unconfirmed'> | null
 }
 /** ``prompt_turn._result_status``. */
 export type TurnStatus = 'complete' | 'error' | 'interrupted'

@@ -838,6 +838,16 @@ class InterruptControlMixin:
                     _reset_interrupt_flags(self, preserve_redirect=False)
                     _clear_interrupt_signals(self)
         with _ic_lock(self, "_pending_steer_lock"):
+            staged = vars(self).get("_steer_undispatched_rows")
+            if staged:
+                kept_staged = []
+                for stage_id, row, row_parts in staged:
+                    remaining = [part for part in row_parts if part.ticket != ticket]
+                    if any(part.ticket is not None for part in remaining):
+                        kept_staged.append((stage_id, row, remaining))
+                    else:
+                        row.pop(_STEER_STAGE_KEY, None)
+                staged[:] = kept_staged
             parts = _steer_parts(self)
             kept = [part for part in parts if part.ticket != ticket]
             consumed = _steer_fates(self).pop(ticket, True)

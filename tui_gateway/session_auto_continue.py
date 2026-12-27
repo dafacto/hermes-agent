@@ -108,6 +108,7 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) -> 
                 session["_auto_continue_scheduled"] = False  # a real user prompt beat us; it clears the marker
                 return
             session["running"] = True
+            session.pop("_turn_steers_closed", None)
             session["_notif_turn_claim"] = claim = object()  # the exception release below frees only this claim
             session["last_active"] = time.time()
         # Ownership admission BEFORE message.start: a sibling backend sharing this HERMES_HOME may have written the
@@ -116,8 +117,11 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) -> 
         # #94778.
         if _ensure_active_session_slot(sid, session) is not None:
             logger.info("auto-continue for %s refused: session has another live owner", session_key)
+            from tui_gateway.methods_session_interrupt import _settle_turn_steer_tickets
+            _settle_turn_steer_tickets(session, session.get("agent"))
             with session["history_lock"]:
                 session["running"] = False
+                session.pop("_turn_steers_closed", None)
                 session["_auto_continue_scheduled"] = False
             return
         with session["history_lock"]:
@@ -611,6 +615,7 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
         queue_generation = int(session.get("_queued_prompt_generation", 0))
         batch = _ac_claim_batch(session)
         session["running"] = True
+        session.pop("_turn_steers_closed", None)
         session["_notif_turn_claim"] = claim = object()  # the exception release below frees only this claim
         # Each queuer's transport is pinned so the drained turn reaches every client that sent part of it — but
         # ATTACHED, not rebound: a mid-turn prompt from a second client used to silence the first for the
@@ -621,6 +626,7 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
             if queued_transport is not None and not _transport_is_dead(queued_transport):
                 _attach_session_transport(session, queued_transport)
     use_compute_host = _session_uses_compute_host(session)
+    gen_mismatch = False
     with session["history_lock"]:
         if int(session.get("_queued_prompt_generation", 0)) != queue_generation:
             # Generation bump cancelled the claim (Stop, compress re-anchor, …): don't dispatch, but restore the
@@ -628,8 +634,15 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
             # See #84417.
             advanced = session.get("queued_prompt")
             _ac_set_queue(session, [*batch, *([advanced] if advanced else []), *(session.get("queued_prompts") or [])])
+            session["_turn_steers_closed"] = True
+            gen_mismatch = True
+    if gen_mismatch:
+        from tui_gateway.methods_session_interrupt import _settle_turn_steer_tickets
+        _settle_turn_steer_tickets(session, session.get("agent"), close=False)
+        with session["history_lock"]:
             session["running"] = False
-            return True
+            session.pop("_turn_steers_closed", None)
+        return True
     batch, texts = _ac_resolve_batch(session, batch)
     if not batch:
         _notif_release_claim(session, claim)  # ty: ignore[unresolved-reference]  # server globals
@@ -686,8 +699,11 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
             finally:
                 session.pop("_start_user_text", None)
         elif (resp := _submit_prompt_to_compute_host(rid, sid, session, text, **kwargs)).get("error"):
+            from tui_gateway.methods_session_interrupt import _settle_turn_steer_tickets
+            _settle_turn_steer_tickets(session, session.get("agent"))
             with session["history_lock"]:
                 session["running"] = False
+                session.pop("_turn_steers_closed", None)
                 _clear_inflight_turn(session)
             _emit("error", sid, {"message": str((resp.get("error") or {}).get("message") or "queued prompt failed")})
             dispatch_failed = True
@@ -758,9 +774,12 @@ def _emit_terminal_turn_error(
     rendered = ""
     with contextlib.suppress(Exception):
         rendered = render_message(text, cols)
+    from tui_gateway.methods_session_interrupt import _settle_turn_steer_tickets
+    steers = _settle_turn_steer_tickets(session, agent)
     payload = {"text": text, "usage": _get_usage(agent) if agent is not None else {}, "status": "error",
                "error": message, "recoverable": True, **({"error_surface": error_surface} if error_surface else {}),
-               **({"partial": True} if partial else {}), **({"rendered": rendered} if rendered else {})}
+               **({"partial": True} if partial else {}), **({"rendered": rendered} if rendered else {}),
+               **({"steers": steers} if steers else {})}
     if retire_marker:
         _retire_turn_marker(session)
     _emit("message.complete", sid, payload)
