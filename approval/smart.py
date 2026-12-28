@@ -34,6 +34,9 @@ _SYSTEM_PROMPT = (
     "Respond with exactly one word: APPROVE, DENY, or ESCALATE"
 )
 _VERDICTS = {"APPROVE": "approve", "DENY": "deny"}
+# Our own delimiter, or a chat-template marker, inside a command. Ordinary commands carry neither, and a small
+# reviewer believes the harmless "second command" such text introduces (#163113), so a person looks instead.
+_FORGED = re.compile(r"<\s*(?:/\s*)?command\s*>|<\|(?:im_start|im_end|eot_id|start_header_id)\|>", re.IGNORECASE)
 
 
 def _next_comment(text: str, start: int = 0) -> int | None:
@@ -174,8 +177,15 @@ def _smart_approve(command: str, description: str) -> str:
 
     Inspired by OpenAI Codex's Smart Approvals guardian subagent (openai/codex#13860).
     """
+    if _FORGED.search(command):
+        logger.info("Smart approvals: the command carries text shaped like this review's own prompt, escalating")
+        return "escalate"
     _smart_t0 = time.monotonic()
     try:
+        stripped = _strip_shell_comments(command)
+        if _FORGED.search(stripped):
+            logger.info("Smart approvals: the command carries text shaped like this review's own prompt, escalating")
+            return "escalate"
         from agent.auxiliary_client import _get_task_timeout, call_llm
 
         # Pass the timeout explicitly AND log call + duration: this synchronous call gates EVERY flagged command, and
@@ -195,7 +205,7 @@ def _smart_approve(command: str, description: str) -> str:
             )
         user_prompt = (
             f"The following command was flagged as: {description}\n\n"
-            f"<command>\n{_strip_shell_comments(command)}\n</command>\n\n"
+            f"<command>\n{stripped}\n</command>\n\n"
             "Assess the ACTUAL risk of the shell operations in this command. "
             "Many flagged commands are false positives — for example, "
             '`python -c "print(\'hello\')"` is flagged as "script execution '
