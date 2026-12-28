@@ -6,7 +6,15 @@ bodies close over server.py globals through ``method_ctx.bind_module`` exactly a
 from the parent's ``register()`` via ``HandlerRegistry``.
 """
 
+import contextlib
+import dataclasses
+import inspect
+import logging
+from typing import Any
+
 from .method_ctx import HandlerRegistry, bind_module
+
+logger = logging.getLogger("tui_gateway.server")
 
 _registry = HandlerRegistry()
 method = _registry.method
@@ -123,11 +131,221 @@ def _(rid, params: dict) -> dict:
                 logger.debug("session.interrupt wake resume failed", exc_info=True)
 
 
+_MAX_STEER_TICKET_LEN = 128
+
+
+def _validate_steer_ticket(raw, verb: str) -> tuple[str | None, str | None]:
+    """Validate optional ``params.ticket``; returns ``(ticket, error_message)``."""
+    if raw is None:
+        return None, None
+    if verb != "steer":
+        return None, "ticket is only accepted by session.steer"
+    if not isinstance(raw, str):
+        return None, "ticket must be a non-empty string"
+    if not raw or not raw.strip() or raw != raw.strip() or len(raw) > _MAX_STEER_TICKET_LEN:
+        return None, f"ticket must be a non-empty string of at most {_MAX_STEER_TICKET_LEN} characters"
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return None, "ticket must not contain control characters"
+    return raw, None
+
+
+def _steer_accepts_ticket(steer_fn) -> bool:
+    """Whether ``steer_fn`` accepts a ``ticket`` keyword argument."""
+    try:
+        sig = inspect.signature(steer_fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == "ticket" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY
+        ):
+            return True
+    return False
+
+
+def _call_agent_steer(agent, text: str, *, voice: str | None = None,
+                      ticket: str | None = None) -> tuple[bool, str | None]:
+    """Invoke ``agent.steer``; returns ``(accepted, forced_settlement_state)``.
+
+    When *ticket* is None the call is byte-identical to the legacy unticketed path. When
+    *ticket* is given and ``agent.steer`` does not accept ``ticket``, falls back to unticketed
+    delivery with ``forced_settlement_state="unconfirmed"`` so it can never be reported unread.
+    """
+    kwargs = {"voice": voice} if voice else {}
+    if ticket is None:
+        return bool(agent.steer(text, **kwargs)), None
+    if _steer_accepts_ticket(agent.steer):
+        return bool(agent.steer(text, ticket=ticket, **kwargs)), None
+    return bool(agent.steer(text, **kwargs)), "unconfirmed"
+
+
+@dataclasses.dataclass(slots=True)
+class _TurnSteerGate:
+    """Per-turn admission and settlement state for ticketed ``session.steer`` calls.
+
+    Opened once inside the turn worker after every early exit (so ``message.complete`` is certain
+    to follow), tied by object identity to every ticketed steer admitted for that turn, and
+    settled at most once. The settled map stays on the gate until reported on a
+    ``message.complete`` frame (including an error recovery frame), and each ticket is reported
+    at most once.
+    """
+
+    open: bool = True
+    tickets: dict[str, tuple[Any, str | None]] = dataclasses.field(default_factory=dict)
+    settled: dict[str, str] | None = None
+    reported: bool = False
+
+
+def _open_turn_steer_gate(session: dict) -> _TurnSteerGate:
+    """Open a fresh per-turn steer gate on *session* under ``history_lock``."""
+    gate = _TurnSteerGate()
+    with session["history_lock"]:
+        session["_turn_steer_gate"] = gate
+    return gate
+
+
+def _purge_agent_steer_ticket(agent, ticket: str) -> None:
+    """Best-effort cleanup if ``agent.withdraw_steer`` raised or was missing on an
+    ``InterruptControlMixin`` instance: remove the ticket from the local buffer so it cannot
+    leak into a later turn, while keeping the reported outcome ``unconfirmed``."""
+    from agent.interrupt_control import InterruptControlMixin
+    if isinstance(agent, InterruptControlMixin):
+        with contextlib.suppress(Exception):
+            InterruptControlMixin.withdraw_steer(agent, ticket)
+
+
+def _settle_one_steer_ticket(agent, ticket: str, forced_state: str | None) -> str:
+    """Settle one ticketed steer -> ``'read' | 'unread' | 'unconfirmed'``.
+
+    Follows ``gateway/session_queued_controls.py::steer_transfers``: read ``steer_evidence``
+    before ``withdraw_steer`` pops the ticket's fate. Any missing method or exception returns
+    ``'unconfirmed'`` and never raises.
+    """
+    if forced_state is not None:
+        return forced_state
+    if agent is None:
+        return "unconfirmed"
+    evidence_fn = getattr(agent, "steer_evidence", None)
+    withdraw_fn = getattr(agent, "withdraw_steer", None)
+    if not callable(withdraw_fn):
+        _purge_agent_steer_ticket(agent, ticket)
+        return "unconfirmed"
+    evidence = None
+    evidence_ok = False
+    if callable(evidence_fn):
+        try:
+            evidence = evidence_fn(ticket)
+            evidence_ok = True
+        except Exception:  # health: allow BLE001 -- settlement must degrade to unconfirmed, never break message.complete
+            logger.debug("steer_evidence(%r) failed", ticket, exc_info=True)
+    withdrawn = False
+    withdraw_ok = False
+    try:
+        withdrawn = bool(withdraw_fn(ticket))
+        withdraw_ok = True
+    except Exception:  # health: allow BLE001 -- settlement must degrade to unconfirmed, never break message.complete
+        logger.debug("withdraw_steer(%r) failed", ticket, exc_info=True)
+        _purge_agent_steer_ticket(agent, ticket)
+    if not (evidence_ok and withdraw_ok):
+        return "unconfirmed"
+    if evidence == "consumed":
+        return "read"
+    if evidence is None and withdrawn:
+        return "unread"
+    return "unconfirmed"
+
+
+def _settle_turn_steer_gate(session: dict, gate: _TurnSteerGate | None, fallback_agent=None) -> dict[str, str]:
+    """Close *gate* under ``history_lock``, settle its tickets at most once, and return the
+    settled map until it has been reported on a ``message.complete`` frame. Never raises."""
+    if gate is None or gate.reported:
+        return {}
+    if gate.settled is not None:
+        return dict(gate.settled)
+    try:
+        with session["history_lock"]:
+            gate.open = False
+            raw_tickets = dict(gate.tickets)
+    except Exception:  # health: allow BLE001 -- settlement must never break message.complete
+        logger.debug("steer gate snapshot failed", exc_info=True)
+        gate.open = False
+        raw_tickets = dict(gate.tickets)
+    settled: dict[str, str] = {}
+    for ticket, entry in raw_tickets.items():
+        if isinstance(entry, tuple) and len(entry) == 2:
+            agent_ref, forced_state = entry
+        else:
+            agent_ref, forced_state = fallback_agent, None
+        settled[ticket] = _settle_one_steer_ticket(
+            agent_ref if agent_ref is not None else fallback_agent, ticket, forced_state,
+        )
+    gate.settled = settled
+    return dict(settled)
+
+
+def _mark_turn_steer_gate_reported(gate: _TurnSteerGate | None) -> None:
+    """Record that *gate*'s settled tickets were emitted on a ``message.complete`` frame."""
+    if gate is not None:
+        gate.reported = True
+
+
+def _close_turn_steer_gate(session: dict, gate: _TurnSteerGate | None, fallback_agent=None) -> None:
+    """Ensure *gate* is closed, settled, and detached from *session* if still current. Never raises."""
+    if gate is None:
+        return
+    try:
+        _settle_turn_steer_gate(session, gate, fallback_agent)
+    finally:
+        try:
+            with session["history_lock"]:
+                gate.open = False
+                if session.get("_turn_steer_gate") is gate:
+                    session.pop("_turn_steer_gate", None)
+        except Exception:  # health: allow BLE001 -- teardown must never mask turn completion
+            logger.debug("steer gate detach failed", exc_info=True)
+
+
+def _apply_ticketed_steer(rid, session: dict, text: str, accepted_status: str,
+                          voice: str | None, ticket: str, gate: _TurnSteerGate | None) -> dict:
+    """Ticketed ``session.steer``: bind to the turn's open *gate* under ``session["history_lock"]``
+    so a steer that paused before the lock or raced settlement is either settled in that same turn
+    or refused, never leaked into a later turn."""
+    with session["history_lock"]:
+        if (
+            not session.get("running")
+            or gate is None
+            or session.get("_turn_steer_gate") is not gate
+            or not gate.open
+        ):
+            return _ok(rid, {"status": "rejected", "text": text})  # ty: ignore[unresolved-reference]  # server globals
+        agent = session.get("agent")
+        if agent is None or not hasattr(agent, "steer"):
+            return _ok(rid, {"status": "rejected", "text": text})  # ty: ignore[unresolved-reference]  # server globals
+        if ticket in gate.tickets:
+            return _err(rid, 4002, f"duplicate steer ticket in current turn: {ticket}")  # ty: ignore[unresolved-reference]  # server globals
+        try:
+            accepted, forced_state = _call_agent_steer(agent, text, voice=voice, ticket=ticket)
+        except Exception as exc:
+            logger.debug("steer failed", exc_info=True)
+            return _err(rid, 5000, f"steer failed: {exc}")  # ty: ignore[unresolved-reference]  # server globals
+        if accepted:
+            gate.tickets[ticket] = (agent, forced_state)
+            _record_inflight_correction(session, text)  # ty: ignore[unresolved-reference]  # server globals
+            _drop_queued_duplicates_of_inflight_user(session)  # ty: ignore[unresolved-reference]  # server globals
+            session["last_active"] = time.time()  # ty: ignore[unresolved-reference]  # server globals
+    return _ok(rid, {"status": accepted_status if accepted else "rejected", "text": text})  # ty: ignore[unresolved-reference]  # server globals
+
+
 def _apply_correction(rid, session: dict, verb: str, text: str, accepted_status: str,
-                      voice: str | None = None) -> dict:
+                      voice: str | None = None, *, ticket: str | None = None,
+                      gate: _TurnSteerGate | None = None) -> dict:
     """``agent.<verb>(text)``; on acceptance record it on the live turn (mid-turn resume rebuilds the bubble)
     and purge queued self-copies so post-turn drain cannot re-fire the old prompt. ``voice``: the client
     heard it said aloud (``params.voice_aside``, agent/voice_turn_route.py)."""
+    if verb == "steer" and ticket is not None:
+        return _apply_ticketed_steer(rid, session, text, accepted_status, voice, ticket, gate)
     try:
         accepted = getattr(session["agent"], verb)(text, **({"voice": voice} if voice else {}))
     except Exception as exc:
@@ -144,7 +362,8 @@ def _apply_correction(rid, session: dict, verb: str, text: str, accepted_status:
     return _ok(rid, {"status": accepted_status if accepted else "rejected", "text": text})
 
 
-def _queue_correction(rid, session: dict, text: str) -> dict:
+def _queue_correction(rid, session: dict, text: str, *, ticket: str | None = None,
+                      gate: _TurnSteerGate | None = None) -> dict:
     """Durably queue a correction that cannot reach the live agent yet.
 
     ``session.steer`` and ``session.redirect`` bypass ``prompt.submit`` on
@@ -158,11 +377,26 @@ def _queue_correction(rid, session: dict, text: str) -> dict:
     with session["history_lock"]:
         if not session.get("running"):
             return _ok(rid, {"status": "rejected", "text": text})
+        record_on_gate = False
+        if ticket is not None:
+            if gate is None and session.get("_manual_compress_active"):
+                # Manual /compress has no turn gate or message.complete: keep today's behavior
+                # (queued prompt runs next, no steers entry, never unread).
+                pass
+            elif gate is None or session.get("_turn_steer_gate") is not gate or not gate.open:
+                return _ok(rid, {"status": "rejected", "text": text})  # ty: ignore[unresolved-reference]  # server globals
+            elif ticket in gate.tickets:
+                return _err(rid, 4002, f"duplicate steer ticket in current turn: {ticket}")  # ty: ignore[unresolved-reference]  # server globals
+            else:
+                record_on_gate = True
         submitted_at = time.time()  # ty: ignore[unresolved-reference]  # server globals
         envelope = _enqueue_prompt(session, text, current_transport() or _stdio_transport)
         if envelope is not None:
             envelope.setdefault("_goal_replies", []).append((submitted_at, text))
             _persist_queued_user_row(session, envelope, display_kind=None)
+        if record_on_gate and gate is not None and ticket is not None:
+            # Hermes runs the queued prompt itself after the current turn; never report unread.
+            gate.tickets[ticket] = (None, "unconfirmed")
         session["last_active"] = time.time()
     return _ok(rid, {"status": "queued", "text": text})
 
@@ -176,6 +410,9 @@ def _correction_method(name: str, verb: str, accepted_status: str, supported, un
         attachments = params.get("attachments")
         if attachments is not None and verb != "steer":
             return _err(rid, 4002, "attachments are only accepted by session.steer")  # ty: ignore[unresolved-reference]  # method_ctx binds server globals
+        ticket, ticket_err = _validate_steer_ticket(params.get("ticket"), verb)
+        if ticket_err is not None:
+            return _err(rid, 4002, ticket_err)  # ty: ignore[unresolved-reference]  # method_ctx binds server globals
         if not text and not attachments:
             return _err(rid, 4002, "text is required")
         from agent.voice_turn_route import voice_aside_mode  # bodies run on server.py's globals
@@ -184,6 +421,16 @@ def _correction_method(name: str, verb: str, accepted_status: str, supported, un
         if err:
             return err
         _note_user_input(session)
+        gate = None
+        if ticket is not None:
+            if _session_uses_compute_host(session):  # ty: ignore[unresolved-reference]  # server globals
+                # Compute-host turns keep today's behavior: no steers entry, never unread.
+                ticket = None
+            else:
+                with session["history_lock"]:
+                    candidate = session.get("_turn_steer_gate")
+                    if candidate is not None and candidate.open:
+                        gate = candidate
         agent = session.get("agent")
         # Redirect during the turn-build window (running=True, agent None): queue for the next turn instead of
         # a misleading 4010 the client swallows into a lost follow-up.
@@ -195,7 +442,7 @@ def _correction_method(name: str, verb: str, accepted_status: str, supported, un
         # drains when compression finishes (the Discord-gateway contract; mirrors the
         # interrupt→queue demotion in gateway/run_busy.py for the channel busy path).
         if _session_compression_in_flight(session):
-            return _queue_correction(rid, session, text)
+            return _queue_correction(rid, session, text, ticket=ticket, gate=gate)
         if not supported(agent):
             return _err(rid, 4010, unsupported)
         # An idle agent accepts steer() but only the next turn drains it, spliced after an old tool
@@ -212,11 +459,11 @@ def _correction_method(name: str, verb: str, accepted_status: str, supported, un
             except AuthorityRefusal:
                 return _err(rid, 4002, "invalid attachments")  # ty: ignore[unresolved-reference]  # method_ctx binds server globals
             delivered = steer_media_text(text, [ref["path"] for ref in committed["media"]], committed["media_types"])
-            response = _apply_correction(rid, session, verb, delivered, accepted_status, voice)
+            response = _apply_correction(rid, session, verb, delivered, accepted_status, voice, ticket=ticket, gate=gate)
             if isinstance(response.get("result"), dict):
                 response["result"]["text"] = text  # the ack echoes what the client sent
             return response
-        return _apply_correction(rid, session, verb, text, accepted_status, voice)
+        return _apply_correction(rid, session, verb, text, accepted_status, voice, ticket=ticket, gate=gate)
 
 
 # Inject text into the next tool result without interrupting (AIAgent.steer(): no new user turn, no role

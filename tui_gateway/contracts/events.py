@@ -347,6 +347,11 @@ class MessageCompletePayload(Payload):
     #: The session store did not take this turn's reply (``storage_errors.classify_persistence_error``
     #: cause, e.g. ``disk``); ``warning`` says so. A viewer offers no resume for it.
     unsaved: str | None = None
+    #: Per-ticket settlement for ``session.steer`` calls that named a ``ticket`` in this turn:
+    #: ``"read"`` (a model response returned after a request carrying it was dispatched),
+    #: ``"unread"`` (certain the model never got it and Hermes will not run it), or
+    #: ``"unconfirmed"`` (any other case or uncertainty). Absent when no ticketed steer ran.
+    steers: dict[str, Literal["read", "unread", "unconfirmed"]] | None = None
 
 
 event("message.complete", MessageCompletePayload, doc="The turn ended: final text, usage and outcome.")

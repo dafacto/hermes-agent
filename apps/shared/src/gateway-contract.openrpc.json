@@ -27849,6 +27849,26 @@
             ],
             "default": null,
             "title": "Unsaved"
+          },
+          "steers": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "enum": [
+                    "read",
+                    "unread",
+                    "unconfirmed"
+                  ],
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Steers"
           }
         },
         "title": "MessageCompletePayload",
@@ -43457,6 +43477,18 @@
             ],
             "default": null,
             "title": "Attachments"
+          },
+          "ticket": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Ticket"
           }
         },
         "required": [

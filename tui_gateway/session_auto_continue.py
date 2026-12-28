@@ -758,12 +758,17 @@ def _emit_terminal_turn_error(
     rendered = ""
     with contextlib.suppress(Exception):
         rendered = render_message(text, cols)
+    from tui_gateway.methods_session_interrupt import _mark_turn_steer_gate_reported, _settle_turn_steer_gate
+    steer_gate = session.get("_turn_steer_gate")
+    steers = _settle_turn_steer_gate(session, steer_gate, agent)
     payload = {"text": text, "usage": _get_usage(agent) if agent is not None else {}, "status": "error",
                "error": message, "recoverable": True, **({"error_surface": error_surface} if error_surface else {}),
-               **({"partial": True} if partial else {}), **({"rendered": rendered} if rendered else {})}
+               **({"partial": True} if partial else {}), **({"rendered": rendered} if rendered else {}),
+               **({"steers": steers} if steers else {})}
     if retire_marker:
         _retire_turn_marker(session)
     _emit("message.complete", sid, payload)
+    _mark_turn_steer_gate_reported(steer_gate)
 
 
 def _restore_agent_history_after_turn_error(session: dict, agent) -> bool:

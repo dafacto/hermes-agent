@@ -583,6 +583,7 @@ class _TurnRun:
     prompt_text: str = ""
     marker_key: str = ""
     receipt_attempted: bool = False
+    steer_gate: Any = None
 
 
 def _adopt_out_of_band_turns(session: dict) -> None:
@@ -1112,6 +1113,13 @@ def _pause_mark(session: dict, status: str) -> dict:
     return {"paused": True} if status == "interrupted" and pause is True else {}
 
 
+def _steers_mark(session: dict, gate: Any, agent: Any) -> dict:
+    """``{"steers": {ticket: state}}`` when ticketed steers ran in this turn, else ``{}``."""
+    from tui_gateway.methods_session_interrupt import _settle_turn_steer_gate
+    steers = _settle_turn_steer_gate(session, gate, agent)
+    return {"steers": steers} if steers else {}
+
+
 def _complete_turn_payload(session: dict, st: _TurnRun, status_note: str | None, cols: int):
     """``(payload, raw, status)`` for message.complete; retains/clears the inflight turn and
     settles the hosted-room terminal receipt."""
@@ -1141,7 +1149,10 @@ def _complete_turn_payload(session: dict, st: _TurnRun, status_note: str | None,
     receipt = _persisted_turn_receipt(st, raw, status)
     if _is_bot_mode_session(session):
         raw = _bot_mode_delivery_text(raw, successful=status == "complete")
-    payload = {"text": raw, "usage": _get_usage(agent), "status": status, **_pause_mark(session, status)}
+    payload = {
+        "text": raw, "usage": _get_usage(agent), "status": status,
+        **_pause_mark(session, status), **_steers_mark(session, getattr(st, "steer_gate", None), agent),
+    }
     if receipt:
         payload["persisted_turn"] = receipt
     if last_reasoning:
@@ -1394,6 +1405,8 @@ def _run_prompt_submit(
                     st.receipt_committed = True
                 return
             prompt, run_message, persist_run_message, cols, streamer = prepared
+            from tui_gateway.methods_session_interrupt import _mark_turn_steer_gate_reported, _open_turn_steer_gate
+            st.steer_gate = _open_turn_steer_gate(session)
             _invoke_agent(
                 sid, session, st, prompt, run_message, streamer, images, display_kind,
                 display_metadata, turn_author, text, persist_run_message=persist_run_message,
@@ -1406,6 +1419,7 @@ def _run_prompt_submit(
                 from tui_gateway.free_tier_task_done import note_task_done
                 note_task_done(session, st.result, st.agent, display_kind)
             _emit("message.complete", sid, payload)
+            _mark_turn_steer_gate_reported(st.steer_gate)
             goal_followup = _goal_followup_after_turn(
                 sid, session, st.result, status, raw,
                 user_message=goal_reply)
@@ -1423,6 +1437,8 @@ def _run_prompt_submit(
                 reset_transport(transport_token)
                 # A stale interim closure must not fire during a later turn.
                 st.agent.interim_assistant_callback = None
+                from tui_gateway.methods_session_interrupt import _close_turn_steer_gate
+                _close_turn_steer_gate(session, st.steer_gate, st.agent)
                 with session["history_lock"]:
                     session["running"] = False
                     session["last_active"] = time.time()

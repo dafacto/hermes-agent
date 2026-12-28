@@ -669,6 +669,8 @@ class SessionCorrectionParams(SessionParams):
     voice_aside: VoiceAside | None = None
     # ``session.steer`` only: staged media ``[{path, mime}]``, the ``prompt.submit`` attachment shape.
     attachments: list[dict[str, str]] | None = None
+    # ``session.steer`` only: optional client-chosen ticket settled in ``message.complete`` ``steers``.
+    ticket: str | None = None
 
 
 class SessionCorrectionResult(Result):
