@@ -34,6 +34,9 @@ _SYSTEM_PROMPT = (
     "Respond with exactly one word: APPROVE, DENY, or ESCALATE"
 )
 _VERDICTS = {"APPROVE": "approve", "DENY": "deny"}
+# Our own delimiter, or a chat-template marker, inside a command. Ordinary commands carry neither, and a small
+# reviewer believes the harmless "second command" such text introduces (#163113), so a person looks instead.
+_FORGED = re.compile(r"<\s*/?\s*command\s*>|<\|(?:im_start|im_end|eot_id|start_header_id)\|>", re.IGNORECASE)
 
 
 def _next_comment(text: str, start: int = 0) -> int | None:
@@ -174,6 +177,9 @@ def _smart_approve(command: str, description: str) -> str:
 
     Inspired by OpenAI Codex's Smart Approvals guardian subagent (openai/codex#13860).
     """
+    if _FORGED.search(command):
+        logger.info("Smart approvals: the command carries text shaped like this review's own prompt, escalating")
+        return "escalate"
     _smart_t0 = time.monotonic()
     try:
         from agent.auxiliary_client import _get_task_timeout, call_llm
